@@ -1,0 +1,13 @@
+# Dependencies
+node_modules/
+dist/
+
+# Rust / Tauri build artifacts
+src-tauri/target/
+
+# Local runtime state & IDE
+.DS_Store
+Thumbs.db
+*.log
+.agent/runs/
+.vidar/

@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"Vidar 默认桌面权限（仅包含窗口基础能力与本地文件夹选择对话框）","local":true,"windows":["main"],"permissions":["core:default","dialog:allow-open"]}}
