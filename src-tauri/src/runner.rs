@@ -7,13 +7,13 @@
 //! - 策划模式自动解析可读的「预期效果 & 策划建议」提案卡，同时静默提取 TASK.md。
 //! - 命中风控关键词立即熔断，绝不自动重试。
 
-use crate::config::resolve_provider_executable;
+use crate::config::{resolve_provider_executable, strip_ansi_codes};
 use crate::context_packer::pack_worker_context;
 use crate::guardrails::GuardrailManager;
 use crate::models::{
-    CliMode, CrossReviewFinding, CrossReviewResult, EffortStyle, GitDiffInfo, PackedContext,
-    PlanProposal, ProviderConfig, RoleSlotConfig, StreamLogEvent, SwarmLaneResult, SwarmRunResult,
-    SwarmStreamEvent, WorkerRunResult,
+    CliMode, CrossReviewFinding, CrossReviewResult, EffortStyle, ExperienceMode, GitDiffInfo,
+    PackedContext, PlanProposal, ProviderConfig, RoleSlotConfig, StreamLogEvent, SwarmLaneResult,
+    SwarmRunResult, SwarmStreamEvent, WorkerRunResult,
 };
 use crate::workspace::{
     create_git_snapshot, ensure_workspace_initialized, get_git_diff, get_git_status_files,
@@ -38,6 +38,50 @@ const WINDOWS_ARG_SAFE_LIMIT: usize = 4_000;
 pub type LogEmitter = Arc<dyn Fn(StreamLogEvent) + Send + Sync>;
 pub type SwarmEmitter = Arc<dyn Fn(SwarmStreamEvent) + Send + Sync>;
 pub type SpillTaskpackFn<'a> = &'a dyn Fn(&str) -> Result<String, String>;
+
+/// 清洗终端控制序列（ANSI CSI/OSC、\r 进度覆盖、退格符），根治 OpenCode 等 CLI 日志框花屏。
+pub fn clean_terminal_line(raw: &str) -> Option<String> {
+    let resolved_cr = raw.rsplit('\r').next().unwrap_or(raw);
+    let no_ansi = strip_ansi_codes(resolved_cr);
+    let cleaned: String = no_ansi
+        .chars()
+        .filter(|&c| c == '\t' || (!c.is_control()))
+        .collect();
+    let trimmed = cleaned.trim_end();
+    // 跳过纯旋转动画字符或无意义空白帧
+    let core = trimmed.trim();
+    if core.is_empty()
+        || matches!(
+            core,
+            "⠋" | "⠙" | "⠹" | "⠸" | "⠼" | "⠴" | "⠦" | "⠧" | "⠇" | "⠏" | "|" | "/" | "-" | "\\"
+        )
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// 识别上游瞬时网络断流（绝不包含 403/429/ToS 等账号风控词），用于提示「一键断点续跑」或受控退避重试。
+pub fn is_transient_network_error(output: &str) -> bool {
+    let low = output.to_ascii_lowercase();
+    const PATTERNS: &[&str] = &[
+        "no response.create frame",
+        "connection reset",
+        "econnreset",
+        "etimedout",
+        "econnrefused",
+        "unexpected eof",
+        "broken pipe",
+        "socket hang up",
+        "stream disconnected",
+        "502 bad gateway",
+        "503 service unavailable",
+        "504 gateway timeout",
+        "overloaded_error",
+        "upstream connect error",
+    ];
+    PATTERNS.iter().any(|p| low.contains(p))
+}
 
 #[allow(clippy::too_many_arguments)]
 pub fn build_cli_invocation(
@@ -169,10 +213,17 @@ pub fn parse_plan_proposal(stdout_text: &str) -> PlanProposal {
             continue;
         }
         if line.starts_with('#') || line.starts_with("**") {
-            if line.contains("预期效果") || line.to_ascii_lowercase().contains("expected") {
+            if line.contains("预期效果")
+                || line.contains("方案要点")
+                || line.to_ascii_lowercase().contains("expected")
+            {
                 section = Some("outcomes");
                 continue;
-            } else if line.contains("策划建议") || line.contains("建议") || line.to_ascii_lowercase().contains("suggestion") {
+            } else if line.contains("策划建议")
+                || line.contains("风险与取舍")
+                || line.contains("建议")
+                || line.to_ascii_lowercase().contains("suggestion")
+            {
                 section = Some("suggestions");
                 continue;
             } else if line.contains("涉及范围") || line.contains("改动范围") || line.to_ascii_lowercase().contains("scope") {
@@ -386,6 +437,15 @@ async fn kill_child_process_tree(child: &mut tokio::process::Child) {
             .creation_flags(CREATE_NO_WINDOW);
         let _ = tk.status().await;
     }
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        let _ = Command::new("kill")
+            .args(["-9", &format!("-{pid}")])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+    }
     let _ = child.kill().await;
 }
 
@@ -474,13 +534,18 @@ pub async fn dispatch_worker(
     role: &str,
     model: &str,
     effort: &str,
+    experience_mode: &ExperienceMode,
     context_files: &[String],
     extra_instruction: &str,
     diff_info: Option<&GitDiffInfo>,
     include_review: bool,
     update_handoff: bool,
     auto_snapshot_before_run: bool,
+    auto_retry_transient: bool,
+    opencode_clean_config_dir: Option<&Path>,
     planner_memory_context: Option<&str>,
+    shared_skills_context: Option<&str>,
+    mounted_skills: Vec<String>,
     guardrails: &GuardrailManager,
     circuit_breaker_keywords: &[String],
     mut cancel_rx: Option<watch::Receiver<bool>>,
@@ -527,6 +592,8 @@ pub async fn dispatch_worker(
         estimated_tokens: 0,
         error: Some(error),
         circuit_breaker_tripped: cb_tripped,
+        transient_disconnect: false,
+        mounted_skills: mounted_skills.clone(),
         output_preview: String::new(),
         plan_proposal: None,
     };
@@ -570,11 +637,13 @@ pub async fn dispatch_worker(
     let packed = pack_worker_context(
         project_dir,
         role,
+        experience_mode,
         context_files,
         extra_instruction,
         diff_info,
         include_review,
         planner_memory_context,
+        shared_skills_context,
         120_000,
         30_000,
     );
@@ -614,152 +683,194 @@ pub async fn dispatch_worker(
     } else {
         format!("{} · {}", model.trim(), effort.trim())
     };
-    emit_status(&format!(
-        "正在启动 {}（{}）…",
-        provider.display_name, model_hint
-    ));
-
-    let _slot = match guardrails
-        .acquire_slot(&provider.id, provider.max_concurrency, provider.cooldown_sec)
-        .await
-    {
-        Ok(s) => s,
-        Err(err) => return make_fail(err.clone(), "blocked by guardrail", err, true, false),
-    };
-
-    let mut cmd = Command::new(&argv[0]);
-    if argv.len() > 1 {
-        cmd.args(&argv[1..]);
-    }
-    cmd.current_dir(project_dir)
-        .stdin(if stdin_payload.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            let err = format!("启动官方 CLI 失败：{e}");
-            return make_fail(err.clone(), "spawn error", err, false, false);
-        }
-    };
-
-    if let (Some(mut child_stdin), Some(payload)) = (child.stdin.take(), stdin_payload) {
-        let _ = child_stdin.write_all(payload.as_bytes()).await;
-        let _ = child_stdin.shutdown().await;
-    }
-
-    let stdout_pipe = child.stdout.take().expect("stdout piped");
-    let stderr_pipe = child.stderr.take().expect("stderr piped");
-
-    let run_id_out = run_id.clone();
-    let prov_out = provider.id.clone();
-    let role_out = role.to_string();
-    let emit_out = emitter.clone();
-
-    let stdout_task = tokio::spawn(async move {
-        let mut lines = BufReader::new(stdout_pipe).lines();
-        let mut buf = String::new();
-        while let Ok(Some(line)) = lines.next_line().await {
-            if let Some(ref cb) = emit_out {
-                cb(StreamLogEvent {
-                    run_id: run_id_out.clone(),
-                    provider: prov_out.clone(),
-                    role: role_out.clone(),
-                    stream: "stdout".into(),
-                    line: line.clone(),
-                });
-            }
-            buf.push_str(&line);
-            buf.push('\n');
-        }
-        buf
-    });
-
-    let run_id_err = run_id.clone();
-    let prov_err = provider.id.clone();
-    let role_err = role.to_string();
-    let emit_err = emitter.clone();
-
-    let stderr_task = tokio::spawn(async move {
-        let mut lines = BufReader::new(stderr_pipe).lines();
-        let mut buf = String::new();
-        while let Ok(Some(line)) = lines.next_line().await {
-            if let Some(ref cb) = emit_err {
-                cb(StreamLogEvent {
-                    run_id: run_id_err.clone(),
-                    provider: prov_err.clone(),
-                    role: role_err.clone(),
-                    stream: "stderr".into(),
-                    line: line.clone(),
-                });
-            }
-            buf.push_str(&line);
-            buf.push('\n');
-        }
-        buf
-    });
-
-    // 等待子进程完成：默认 timeout_sec == 0（不强制超时）；支持用户手动随时停止
+    let max_attempts: usize = if auto_retry_transient { 3 } else { 1 };
     let mut exit_code: Option<i32> = None;
     let mut timed_out = false;
     let mut cancelled = false;
+    let mut stdout_text = String::new();
+    let mut stderr_text = String::new();
 
-    let cancel_fut = async {
-        if let Some(ref mut rx) = cancel_rx {
-            if *rx.borrow() {
-                return;
+    for attempt in 1..=max_attempts {
+        if attempt == 1 {
+            emit_status(&format!(
+                "正在启动 {}（{}）…",
+                provider.display_name, model_hint
+            ));
+        } else {
+            let backoff_sec = (attempt as u64) * 3;
+            emit_status(&format!(
+                "检测到上游瞬时网络断流，等待 {backoff_sec}s 后进行第 {attempt}/{max_attempts} 次温和续跑…"
+            ));
+            tokio::time::sleep(Duration::from_secs(backoff_sec)).await;
+        }
+
+        let _slot = match guardrails
+            .acquire_slot(&provider.id, provider.max_concurrency, provider.cooldown_sec)
+            .await
+        {
+            Ok(s) => s,
+            Err(err) => return make_fail(err.clone(), "blocked by guardrail", err, true, false),
+        };
+
+        let mut cmd = Command::new(&argv[0]);
+        if argv.len() > 1 {
+            cmd.args(&argv[1..]);
+        }
+        cmd.current_dir(project_dir)
+            .stdin(if stdin_payload.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
+        if provider.id == "opencode" {
+            if let Some(clean_dir) = opencode_clean_config_dir {
+                cmd.env("OPENCODE_CONFIG_DIR", clean_dir);
             }
-            while rx.changed().await.is_ok() {
+        }
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                let err = format!("启动官方 CLI 失败：{e}");
+                return make_fail(err.clone(), "spawn error", err, false, false);
+            }
+        };
+
+        if let (Some(mut child_stdin), Some(payload)) = (child.stdin.take(), stdin_payload.as_ref()) {
+            let _ = child_stdin.write_all(payload.as_bytes()).await;
+            let _ = child_stdin.shutdown().await;
+        }
+
+        let stdout_pipe = child.stdout.take().expect("stdout piped");
+        let stderr_pipe = child.stderr.take().expect("stderr piped");
+
+        let run_id_out = run_id.clone();
+        let prov_out = provider.id.clone();
+        let role_out = role.to_string();
+        let emit_out = emitter.clone();
+
+        let stdout_task = tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout_pipe).lines();
+            let mut buf = String::new();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let Some(clean) = clean_terminal_line(&line) {
+                    if let Some(ref cb) = emit_out {
+                        cb(StreamLogEvent {
+                            run_id: run_id_out.clone(),
+                            provider: prov_out.clone(),
+                            role: role_out.clone(),
+                            stream: "stdout".into(),
+                            line: clean.clone(),
+                        });
+                    }
+                    buf.push_str(&clean);
+                    buf.push('\n');
+                }
+            }
+            buf
+        });
+
+        let run_id_err = run_id.clone();
+        let prov_err = provider.id.clone();
+        let role_err = role.to_string();
+        let emit_err = emitter.clone();
+
+        let stderr_task = tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr_pipe).lines();
+            let mut buf = String::new();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let Some(clean) = clean_terminal_line(&line) {
+                    if let Some(ref cb) = emit_err {
+                        cb(StreamLogEvent {
+                            run_id: run_id_err.clone(),
+                            provider: prov_err.clone(),
+                            role: role_err.clone(),
+                            stream: "stderr".into(),
+                            line: clean.clone(),
+                        });
+                    }
+                    buf.push_str(&clean);
+                    buf.push('\n');
+                }
+            }
+            buf
+        });
+
+        exit_code = None;
+        timed_out = false;
+        cancelled = false;
+
+        let cancel_fut = async {
+            if let Some(ref mut rx) = cancel_rx {
                 if *rx.borrow() {
                     return;
                 }
+                while rx.changed().await.is_ok() {
+                    if *rx.borrow() {
+                        return;
+                    }
+                }
             }
-        }
-        std::future::pending::<()>().await;
-    };
+            std::future::pending::<()>().await;
+        };
 
-    if provider.timeout_sec > 0 {
-        let timeout_fut = tokio::time::sleep(Duration::from_secs(provider.timeout_sec));
-        tokio::select! {
-            status_res = child.wait() => {
-                if let Ok(status) = status_res {
-                    exit_code = status.code();
+        if provider.timeout_sec > 0 {
+            let timeout_fut = tokio::time::sleep(Duration::from_secs(provider.timeout_sec));
+            tokio::select! {
+                status_res = child.wait() => {
+                    if let Ok(status) = status_res {
+                        exit_code = status.code();
+                    }
+                }
+                _ = cancel_fut => {
+                    cancelled = true;
+                    kill_child_process_tree(&mut child).await;
+                }
+                _ = timeout_fut => {
+                    timed_out = true;
+                    kill_child_process_tree(&mut child).await;
                 }
             }
-            _ = cancel_fut => {
-                cancelled = true;
-                kill_child_process_tree(&mut child).await;
-            }
-            _ = timeout_fut => {
-                timed_out = true;
-                kill_child_process_tree(&mut child).await;
+        } else {
+            tokio::select! {
+                status_res = child.wait() => {
+                    if let Ok(status) = status_res {
+                        exit_code = status.code();
+                    }
+                }
+                _ = cancel_fut => {
+                    cancelled = true;
+                    kill_child_process_tree(&mut child).await;
+                }
             }
         }
-    } else {
-        tokio::select! {
-            status_res = child.wait() => {
-                if let Ok(status) = status_res {
-                    exit_code = status.code();
-                }
-            }
-            _ = cancel_fut => {
-                cancelled = true;
-                kill_child_process_tree(&mut child).await;
-            }
+
+        stdout_text = stdout_task.await.unwrap_or_default();
+        stderr_text = stderr_task.await.unwrap_or_default();
+
+        if cancelled || timed_out || exit_code == Some(0) {
+            break;
+        }
+
+        // 先检查是否命中风控词：若命中风控绝不重试，直接跳出进入熔断流程
+        let probe_combined = format!("{stdout_text}\n{stderr_text}");
+        let hit_cb_keyword = circuit_breaker_keywords
+            .iter()
+            .any(|kw| !kw.trim().is_empty() && probe_combined.to_ascii_lowercase().contains(&kw.to_ascii_lowercase()));
+        if hit_cb_keyword || !is_transient_network_error(&probe_combined) || attempt >= max_attempts {
+            break;
         }
     }
-
-    let stdout_text = stdout_task.await.unwrap_or_default();
-    let stderr_text = stderr_task.await.unwrap_or_default();
     let duration_sec = (started.elapsed().as_secs_f64() * 100.0).round() / 100.0;
 
     let status_note = if cancelled {
@@ -823,6 +934,8 @@ pub async fn dispatch_worker(
             estimated_tokens: packed.estimated_tokens,
             error: if cancelled { None } else { Some(status_note) },
             circuit_breaker_tripped: false,
+            transient_disconnect: false,
+            mounted_skills: mounted_skills.clone(),
             output_preview: stdout_text.chars().take(4000).collect(),
             plan_proposal: None,
         };
@@ -862,6 +975,8 @@ pub async fn dispatch_worker(
             estimated_tokens: packed.estimated_tokens,
             error: Some(err),
             circuit_breaker_tripped: true,
+            transient_disconnect: false,
+            mounted_skills: mounted_skills.clone(),
             output_preview: String::new(),
             plan_proposal: None,
         };
@@ -871,6 +986,7 @@ pub async fn dispatch_worker(
         extract_handoff_fields(&stdout_text, &stderr_text, 280);
     let changed_files = get_git_status_files(project_dir);
     let ok = exit_code == Some(0);
+    let transient_disconnect = !ok && is_transient_network_error(&combined);
 
     let plan_proposal = if ok && role == "plan" {
         let proposal = parse_plan_proposal(&stdout_text);
@@ -944,6 +1060,8 @@ pub async fn dispatch_worker(
         estimated_tokens: packed.estimated_tokens,
         error: error_msg,
         circuit_breaker_tripped: false,
+        transient_disconnect,
+        mounted_skills,
         output_preview: preview,
         plan_proposal,
     }
@@ -955,8 +1073,11 @@ pub async fn run_cross_review(
     provider: &ProviderConfig,
     model: &str,
     effort: &str,
+    experience_mode: &ExperienceMode,
     base_ref: &str,
     extra_instruction: &str,
+    auto_retry_transient: bool,
+    opencode_clean_config_dir: Option<&Path>,
     guardrails: &GuardrailManager,
     circuit_breaker_keywords: &[String],
     cancel_rx: Option<watch::Receiver<bool>>,
@@ -979,13 +1100,18 @@ pub async fn run_cross_review(
         "review",
         model,
         effort,
+        experience_mode,
         &[],
         &instruction,
         Some(&diff_info),
         false,
         false,
         false,
+        auto_retry_transient,
+        opencode_clean_config_dir,
         None,
+        None,
+        Vec::new(),
         guardrails,
         circuit_breaker_keywords,
         cancel_rx,
@@ -1022,7 +1148,93 @@ pub struct SwarmLaneSpec {
     effort: String,
 }
 
-/// 生成 2~4 条并行专业分工通道，优先分散路由到本机所有可用官方 CLI 以实现真并发且规避单账号风控。
+/// 将本轮目标/TASK.md 拆分为 N 个互不重叠的纯执行子任务（全员 implement 施工，绝不混入 plan/review）。
+pub fn split_swarm_subtasks(base_instruction: &str, lane_count: usize) -> Vec<(String, String)> {
+    let clamped = lane_count.clamp(2, 4);
+    let bullet_re = Regex::new(r"^(?:[-*•]|\d+[\.、\)])\s+(.+)$").expect("valid bullet re");
+
+    // 优先抽取 TASK.md 或用户指令中已列出的要点/子项做均匀切分
+    let extracted_items: Vec<String> = base_instruction
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("<!--"))
+        .filter_map(|l| bullet_re.captures(l).map(|c| c[1].trim().to_string()))
+        .filter(|item| {
+            let low = item.to_ascii_lowercase();
+            !low.starts_with("**goal**")
+                && !low.starts_with("**scope")
+                && !low.starts_with("**acceptance")
+                && item.chars().count() >= 5
+        })
+        .collect();
+
+    if extracted_items.len() >= clamped {
+        let mut buckets: Vec<Vec<String>> = vec![Vec::new(); clamped];
+        for (i, item) in extracted_items.into_iter().enumerate() {
+            buckets[i % clamped].push(item);
+        }
+        return buckets
+            .into_iter()
+            .enumerate()
+            .map(|(idx, items)| {
+                let first_preview: String = items[0].chars().take(18).collect();
+                let title = format!("子任务 #{} · {}", idx + 1, first_preview);
+                let list_md = items
+                    .iter()
+                    .map(|x| format!("- {x}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let prompt = format!(
+                    "你是 Swarm 并发执行团队的【子代理 #{}/{}】（纯执行施工角色）。\n\
+                     其他子代理正在同时并行修改其他模块，请**严格只修改你负责的子任务文件范围**，不要改写无关模块。\n\n\
+                     ### 你专属负责的子任务\n{list_md}\n\n\
+                     ### 全局目标背景（只读参考）\n{base_instruction}",
+                    idx + 1,
+                    clamped
+                );
+                (title, prompt)
+            })
+            .collect();
+    }
+
+    // 兜底：若目标为单句大需求，按工程职责横向切分为 N 个互补且低冲突的执行分片
+    let slice_templates: [(&str, &str); 4] = [
+        (
+            "子任务 #1 · 核心逻辑与数据层实现",
+            "聚焦完成核心业务逻辑、数据结构或后端接口实现，确保代码干净、可编译并导出清晰接口给其他模块调用。",
+        ),
+        (
+            "子任务 #2 · 交互界面与集成适配",
+            "聚焦完成前端页面/组件、命令行入口或外部模块集成适配，严格复用核心接口，不要重复实现或覆盖核心层内部逻辑。",
+        ),
+        (
+            "子任务 #3 · 单元测试与边界校验",
+            "聚焦补充针对性的单元测试、空值/异常边界防护与构建验证脚本，确保改动零回归且不破坏现有接口。",
+        ),
+        (
+            "子任务 #4 · 配置清理与使用文档",
+            "聚焦完善配置文件、错误提示文案与 README/使用说明文档，清晰写出 How To Use，绝不修改核心业务源码。",
+        ),
+    ];
+
+    (0..clamped)
+        .map(|idx| {
+            let (title, directive) = slice_templates[idx];
+            let prompt = format!(
+                "你是 Swarm 并发执行团队的【子代理 #{}/{}】（纯执行施工角色）。\n\
+                 为了避免并发写冲突，请严格聚焦你专属的分工切面：\n\
+                 {}\n\n\
+                 ### 本轮总目标\n{base_instruction}",
+                idx + 1,
+                clamped,
+                directive
+            );
+            (title.to_string(), prompt)
+        })
+        .collect()
+}
+
+/// 生成 N 条并发执行通道：先按任务拆分子任务，再全部派发给用户选定的执行人 CLI（绝不擅自调用未选中的第三方 CLI）。
 pub fn plan_swarm_lanes(
     lane_count: usize,
     base_instruction: &str,
@@ -1033,79 +1245,56 @@ pub fn plan_swarm_lanes(
     let clamped = lane_count.clamp(2, 4);
     let cb_map = guardrails.all_circuit_breakers();
 
-    let available: Vec<ProviderConfig> = all_providers
+    let mut builder_provider = all_providers
         .iter()
-        .filter(|p| {
-            p.enabled
-                && resolve_provider_executable(p).is_some()
-                && !cb_map.get(&p.id).map(|c| c.tripped).unwrap_or(false)
-        })
+        .find(|p| p.id == primary_builder.provider_id)
         .cloned()
-        .collect();
+        .ok_or_else(|| {
+            format!(
+                "未找到选定的执行人 CLI '{}'，请在「角色模型与偏好」中检查配置。",
+                primary_builder.provider_id
+            )
+        })?;
 
-    if available.is_empty() {
-        return Err("未检测到可用的本机官方 CLI（或已全部处于熔断状态），无法启动蜂群执行。".into());
+    if cb_map
+        .get(&builder_provider.id)
+        .map(|c| c.tripped)
+        .unwrap_or(false)
+    {
+        return Err(format!(
+            "执行人 '{}' 当前处于风控熔断状态，已拒绝启动 Swarm 并发。",
+            builder_provider.display_name
+        ));
+    }
+    if resolve_provider_executable(&builder_provider).is_none() {
+        return Err(format!(
+            "本机未检测到执行人 CLI '{}'，无法启动 Swarm 并发。",
+            builder_provider.display_name
+        ));
     }
 
-    // 优先把用户配置的执行人排在首位，其余可用 CLI 依次轮转分散负载
-    let mut ordered = Vec::new();
-    if let Some(p) = available.iter().find(|p| p.id == primary_builder.provider_id) {
-        ordered.push(p.clone());
-    }
-    for p in &available {
-        if !ordered.iter().any(|x| x.id == p.id) {
-            ordered.push(p.clone());
-        }
-    }
+    // 在 Swarm 模式下为选定执行人放开受控并发槽位（2..=4），让 N 个独立进程真正并行施工
+    builder_provider.max_concurrency = builder_provider.max_concurrency.max(clamped);
 
-    let templates: [(&str, &str, &str); 4] = [
-        (
-            "主力攻坚 · 核心落地",
-            "implement",
-            "你负责蜂群第 1 通道【核心落地】：聚焦完成最关键的代码实现或主文档正文修改，确保交付可用且简洁。",
-        ),
-        (
-            "边界加固 · 质量校验",
-            "implement",
-            "你负责蜂群第 2 通道【测试与边界加固】：围绕本轮目标补充边界校验、异常处理或针对性测试，不要推翻核心主逻辑。",
-        ),
-        (
-            "体验与文档 · 成果整理",
-            "plan",
-            "你负责蜂群第 3 通道【成果梳理与文档建议】：以只读视角核对当前项目结构与交付目标，输出面向用户的清晰成果要点与可立即落地的体验优化建议。",
-        ),
-        (
-            "独立审计 · 风险扫描",
-            "review",
-            "你负责蜂群第 4 通道【并发风险审计】：以只读视角快速扫描潜在 Bug、遗漏边界与安全/合规隐患，给出简明结论。",
-        ),
-    ];
-
-    let mut lanes = Vec::with_capacity(clamped);
-    for idx in 0..clamped {
-        let (title, role, directive) = templates[idx];
-        let provider = ordered[idx % ordered.len()].clone();
-        let (model, effort) = if idx == 0 && provider.id == primary_builder.provider_id {
-            (primary_builder.model.clone(), primary_builder.effort.clone())
-        } else {
-            (String::new(), String::new())
-        };
-        let focus_prompt = format!("{directive}\n\n本轮总目标：\n{base_instruction}");
-        lanes.push(SwarmLaneSpec {
+    let subtasks = split_swarm_subtasks(base_instruction, clamped);
+    let lanes = subtasks
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (title, focus_prompt))| SwarmLaneSpec {
             lane_id: idx + 1,
-            title: title.to_string(),
-            role,
+            title,
+            role: "implement",
             focus_prompt,
-            provider,
-            model,
-            effort,
-        });
-    }
+            provider: builder_provider.clone(),
+            model: primary_builder.model.clone(),
+            effort: primary_builder.effort.clone(),
+        })
+        .collect();
 
     Ok(lanes)
 }
 
-/// Swarm It：并发调度多通道子代理协作冲锋，实时推送各通道进度并汇总为一份统一交付汇报。
+/// Swarm It：先将任务拆分为 N 个独立执行子任务，再用用户选定的执行人 CLI 并发施工并统一汇总交付。
 #[allow(clippy::too_many_arguments)]
 pub async fn run_swarm(
     project_dir: &Path,
@@ -1115,6 +1304,7 @@ pub async fn run_swarm(
     primary_builder: &RoleSlotConfig,
     all_providers: &[ProviderConfig],
     auto_snapshot_before_run: bool,
+    opencode_clean_config_dir: Option<&Path>,
     guardrails: &GuardrailManager,
     circuit_breaker_keywords: &[String],
     cancel_rx: watch::Receiver<bool>,
@@ -1137,7 +1327,26 @@ pub async fn run_swarm(
     )?;
     let total_lanes = lanes.len();
 
-    // 先广播全部通道初始排队态，让前端蜂群面板瞬间点亮
+    // 内部联锁取消通道：任意一路命中风控熔断或外部点击急停，立即同时中止全部并发子进程
+    let (internal_cancel_tx, internal_cancel_rx) = watch::channel(false);
+    {
+        let mut ext_rx = cancel_rx.clone();
+        let tx_fwd = internal_cancel_tx.clone();
+        tokio::spawn(async move {
+            if *ext_rx.borrow() {
+                let _ = tx_fwd.send(true);
+                return;
+            }
+            while ext_rx.changed().await.is_ok() {
+                if *ext_rx.borrow() {
+                    let _ = tx_fwd.send(true);
+                    break;
+                }
+            }
+        });
+    }
+
+    // 先广播全部拆好的子任务通道，让前端蜂群面板瞬间展示每路分工
     if let Some(ref emit) = swarm_emitter {
         for lane in &lanes {
             emit(SwarmStreamEvent {
@@ -1146,7 +1355,10 @@ pub async fn run_swarm(
                 lane_title: lane.title.clone(),
                 provider: lane.provider.id.clone(),
                 status: "queued".into(),
-                line: format!("通道 #{} 已分配给 {}，准备并发启动…", lane.lane_id, lane.provider.display_name),
+                line: format!(
+                    "已拆分「{}」→ 派发给 {} 独立进程准备并发施工…",
+                    lane.title, lane.provider.display_name
+                ),
                 lines_count: 0,
                 duration_sec: 0.0,
             });
@@ -1159,9 +1371,11 @@ pub async fn run_swarm(
         let ctx_files = context_files.to_vec();
         let gr = guardrails.clone();
         let kws = circuit_breaker_keywords.to_vec();
-        let rx = cancel_rx.clone();
+        let rx = internal_cancel_rx.clone();
+        let cancel_on_cb = internal_cancel_tx.clone();
         let s_emit = swarm_emitter.clone();
         let sid = swarm_id.clone();
+        let clean_oc = opencode_clean_config_dir.map(|p| p.to_path_buf());
 
         handles.push(tokio::spawn(async move {
             let lane_start = Instant::now();
@@ -1179,7 +1393,7 @@ pub async fn run_swarm(
                     lane_title: lane.title.clone(),
                     provider: lane.provider.id.clone(),
                     status: "running".into(),
-                    line: format!("{} 火力全开执行中…", lane.provider.display_name),
+                    line: format!("{} 独立子代理正在并行施工…", lane.provider.display_name),
                     lines_count: 0,
                     duration_sec: 0.0,
                 });
@@ -1208,19 +1422,28 @@ pub async fn run_swarm(
                 lane.role,
                 &lane.model,
                 &lane.effort,
+                &ExperienceMode::Developer,
                 &ctx_files,
                 &lane.focus_prompt,
                 None,
                 true,
                 false,
                 false,
+                false,
+                clean_oc.as_deref(),
                 None,
+                None,
+                Vec::new(),
                 &gr,
                 &kws,
                 Some(rx),
                 per_lane_emitter,
             )
             .await;
+
+            if res.circuit_breaker_tripped {
+                let _ = cancel_on_cb.send(true);
+            }
 
             let final_status = if res.ok {
                 "done"
@@ -1494,5 +1717,31 @@ Open Risks: None
         assert_eq!(verification, "pytest 6/6 passed");
         assert!(how_to_use.contains("python rename_tool.py ./photos"));
         assert_eq!(risks, "None");
+    }
+
+    #[test]
+    fn terminal_cleaner_strips_ansi_and_resolves_cr_overwrites() {
+        assert_eq!(
+            clean_terminal_line("\x1b[32m⠋ loading...\r\x1b[36mDone building target\x1b[0m"),
+            Some("Done building target".to_string())
+        );
+        assert_eq!(clean_terminal_line("\x1b[2K\r   ⠋   "), None);
+        assert!(is_transient_network_error("Error: Stream closed: No response.create frame"));
+        assert!(!is_transient_network_error("HTTP 403 Forbidden: Terms of Service"));
+    }
+
+    #[test]
+    fn swarm_splitter_partitions_bullets_into_pure_implement_subtasks() {
+        let task = "# Current Task\n\
+            - **Goal**: 重构工作台\n\
+            - 实现用户认证中间件\n\
+            - 编写订单支付状态机\n\
+            - 补充端到端集成测试\n\
+            - 更新部署脚本与环境变量示例\n";
+        let parts = split_swarm_subtasks(task, 3);
+        assert_eq!(parts.len(), 3);
+        assert!(parts[0].1.contains("实现用户认证中间件"));
+        assert!(parts[1].1.contains("编写订单支付状态机"));
+        assert!(parts[2].1.contains("补充端到端集成测试"));
     }
 }

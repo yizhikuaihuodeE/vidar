@@ -1,116 +1,196 @@
-import React, { useEffect, useState, useCallback, useRef } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Play,
-  Compass,
+  Brain,
+  Check,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
-  Check,
-  Terminal,
-  Square,
-  Lightbulb,
-  Sparkles,
-  ShieldCheck,
-  X,
-  Flame,
-  SlidersHorizontal,
-  FolderOpen,
   Code2,
-  BookOpen,
-  Clock,
+  Compass,
+  Edit3,
+  Flame,
+  FolderOpen,
+  GitBranch,
+  History,
+  Menu,
+  Monitor,
+  Moon,
+  Paperclip,
+  Pin,
+  Play,
+  Plus,
+  Puzzle,
+  RotateCcw,
+  Save,
+  Send,
+  Settings,
+  ShieldCheck,
+  SlidersHorizontal,
+  Sparkles,
+  Square,
+  Sun,
+  Terminal,
+  Trash2,
+  X,
 } from "lucide-react";
 import * as api from "./lib/api";
 import type {
   BootstrapState,
-  CrossReviewResult,
+  ChatMessage,
+  ChatSession,
+  ChatStage,
+  ExperienceMode,
   GitDiffInfo,
-  HistoryRecord,
-  PlannerMemoryBundle,
-  PlanProposal,
+  MemoryHubState,
   ProviderConfig,
   RoleAssignment,
+  SkillDraftResult,
+  SkillsHubState,
   StreamLogEvent,
   SwarmStreamEvent,
   ThemeMode,
-  WorkflowMode,
   WorkspaceState,
 } from "./types/vidar";
-import { TopBar } from "./components/TopBar";
+import { MarkdownBlock } from "./components/MarkdownBlock";
 import { RoleModal } from "./components/RoleModal";
-import { EmptyWorkspace } from "./components/EmptyWorkspace";
-import { ReviewComposer } from "./components/ReviewComposer";
-import { CrossReviewPanel } from "./components/CrossReviewPanel";
-import { AssetDrawer } from "./components/AssetDrawer";
-import { SwarmArena } from "./components/SwarmArena";
-import { DeliveryReportCard, type DeliveryPayload } from "./components/DeliveryReportCard";
 import { PreviewModal } from "./components/PreviewModal";
-
-type StageStep = 1 | 2 | 3 | 4;
+import { MemoryHubModal } from "./components/MemoryHubModal";
+import { SkillsHubModal } from "./components/SkillsHubModal";
+import { SwarmArena } from "./components/SwarmArena";
+import { EmptyWorkspace } from "./components/EmptyWorkspace";
 
 const DEFAULT_ROLES: RoleAssignment = {
-  planner: { providerId: "agy", model: "", effort: "high" },
-  builder: { providerId: "opencode", model: "", effort: "medium" },
-  reviewer: { providerId: "gemini", model: "", effort: "" },
+  planner: { providerId: "agy", model: "", effort: "" },
+  builder: { providerId: "opencode", model: "", effort: "" },
+  reviewer: { providerId: "codex", model: "", effort: "" },
 };
+
+function nowTimeStr(): string {
+  const d = new Date();
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+function nowFullStr(): string {
+  const d = new Date();
+  const y = d.getFullYear();
+  const mo = String(d.getMonth() + 1).padStart(2, "0");
+  const da = String(d.getDate()).padStart(2, "0");
+  return `${y}-${mo}-${da} ${nowTimeStr()}`;
+}
+
+function resolveEffectiveTheme(theme: ThemeMode): "light" | "dark" {
+  if (theme === "dark" || theme === "light") return theme;
+  if (typeof window !== "undefined" && window.matchMedia) {
+    return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  }
+  return "light";
+}
+
+function applyThemeToDom(theme: ThemeMode) {
+  const effective = resolveEffectiveTheme(theme);
+  document.documentElement.setAttribute("data-theme", effective);
+  document.documentElement.style.colorScheme = effective;
+}
+
+function makeEmptySession(projectDir: string): ChatSession {
+  const now = nowFullStr();
+  return {
+    id: `sess-${Date.now()}`,
+    title: "新对话",
+    projectDir,
+    createdAt: now,
+    updatedAt: now,
+    activeStage: "plan",
+    pinned: false,
+    messages: [],
+  };
+}
 
 export const App: React.FC = () => {
   const [bootstrap, setBootstrap] = useState<BootstrapState | null>(null);
   const [workspace, setWorkspace] = useState<WorkspaceState | null>(null);
-  const [plannerMemory, setPlannerMemory] = useState<PlannerMemoryBundle | null>(null);
   const [diffInfo, setDiffInfo] = useState<GitDiffInfo | null>(null);
   const [diffLoading, setDiffLoading] = useState(false);
-  const [enablingGit, setEnablingGit] = useState(false);
-  const [hideGitGuideThisSession, setHideGitGuideThisSession] = useState(false);
 
-  const [drawerOpen, setDrawerOpen] = useState(true);
+  // 左侧栏：会话列表、移动端抽屉、手动路径输入
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sessions, setSessions] = useState<ChatSession[]>([]);
+  const [activeSessionId, setActiveSessionId] = useState<string>("");
+  const [showPathInput, setShowPathInput] = useState(false);
+  const [manualPath, setManualPath] = useState("");
+
+  // 跨端记忆中心 & 统一 Skills 中心状态
+  const [memoryHub, setMemoryHub] = useState<MemoryHubState | null>(null);
+  const [skillsHub, setSkillsHub] = useState<SkillsHubState | null>(null);
+  const [memoryModalOpen, setMemoryModalOpen] = useState(false);
+  const [skillsModalOpen, setSkillsModalOpen] = useState(false);
+  const [skillDraft, setSkillDraft] = useState<SkillDraftResult | null>(null);
   const [roleModalOpen, setRoleModalOpen] = useState(false);
-  const [stageStep, setStageStep] = useState<StageStep>(1);
 
-  // 按需预览弹窗（彻底取代底部冗余大卡片，平时不占屏）
+  // 按需预览弹窗（Diff / 文档）
   const [previewModal, setPreviewModal] = useState<"diff" | "doc" | null>(null);
   const [selectedDocPath, setSelectedDocPath] = useState("");
   const [selectedDocContent, setSelectedDocContent] = useState("");
   const [docLoading, setDocLoading] = useState(false);
   const [docError, setDocError] = useState<string | null>(null);
 
-  // 任务输入、策划提案与默认折叠的可选参考文件
-  const [goalInput, setGoalInput] = useState("");
-  const [taskDraft, setTaskDraft] = useState("");
-  const [planProposal, setPlanProposal] = useState<PlanProposal | null>(null);
+  // 主工作台阶段：[ 计划 ] [ 执行 ] [ 检查 ]（完全对应手绘原型顶部 3 个按钮）
+  const [activeStage, setActiveStage] = useState<ChatStage>("plan");
+
+  // 底部常驻对话框（发送后立即清空！）
+  const [composerInput, setComposerInput] = useState("");
   const [showFilePicker, setShowFilePicker] = useState(false);
   const [fileQuery, setFileQuery] = useState("");
   const [selectedContextFiles, setSelectedContextFiles] = useState<string[]>([]);
 
-  // Swarm It 并发配置与实时通道状态
-  const [swarmLanesCount, setSwarmLanesCount] = useState<number>(3);
-  const [swarmLanes, setSwarmLanes] = useState<SwarmStreamEvent[]>([]);
-  const [swarmActive, setSwarmActive] = useState(false);
-  const [swarmBurstAnim, setSwarmBurstAnim] = useState(false);
+  // Plan 直接内联编辑（解决“既不能手动改也不能二次让 agy 改”的痛点）
+  const [editingPlanMsgId, setEditingPlanMsgId] = useState<string | null>(null);
+  const [planEditDraft, setPlanEditDraft] = useState("");
 
-  // 交付成果汇报卡（核心防重跑：执行完成立刻展示交付结果与明确下一步）
-  const [delivery, setDelivery] = useState<DeliveryPayload | null>(null);
-  const [activeHistoryId, setActiveHistoryId] = useState<string | null>(null);
-
-  // 批注与交叉审查
-  const [reviewItems, setReviewItems] = useState<string[]>([]);
-  const [keepItems, setKeepItems] = useState<string[]>([]);
-  const [crossReview, setCrossReview] = useState<CrossReviewResult | null>(null);
-
-  // 执行中状态、实时计时与流式日志
+  // 实时流式运行状态（彻底告别黑盒！）
   const [busyLabel, setBusyLabel] = useState<string | null>(null);
+  const [busyStage, setBusyStage] = useState<ChatStage>("plan");
   const [elapsedSec, setElapsedSec] = useState(0);
   const [stopping, setStopping] = useState(false);
-  const [liveLogs, setLiveLogs] = useState<string[]>([]);
-  const [logsExpanded, setLogsExpanded] = useState(false);
+  const [liveLines, setLiveLines] = useState<string[]>([]);
+  const [liveStreamCollapsed, setLiveStreamCollapsed] = useState(false);
+
+  // Swarm It 并发状态
+  const [swarmLanesCount, setSwarmLanesCount] = useState(3);
+  const [swarmLanes, setSwarmLanes] = useState<SwarmStreamEvent[]>([]);
+  const [swarmActive, setSwarmActive] = useState(false);
+
+  // Git 保护与提示
+  const [enablingGit, setEnablingGit] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const toastTimer = useRef<number | null>(null);
+  const chatEndRef = useRef<HTMLDivElement | null>(null);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
-    if (toastTimer.current) {
-      window.clearTimeout(toastTimer.current);
-    }
+    if (toastTimer.current) window.clearTimeout(toastTimer.current);
     toastTimer.current = window.setTimeout(() => setToast(null), 4200);
   }, []);
+
+  const theme: ThemeMode = bootstrap?.settings.theme ?? "system";
+  const experienceMode: ExperienceMode = bootstrap?.settings.experienceMode ?? "developer";
+  const workflowMode = bootstrap?.settings.workflowMode ?? "rigorous";
+  const roles: RoleAssignment = bootstrap?.settings.roles ?? DEFAULT_ROLES;
+  const autoRetryTransient = bootstrap?.settings.autoRetryTransient ?? false;
+  const opencodeIsolatePlugins = bootstrap?.settings.opencodeIsolatePlugins ?? true;
+  const autoSnapshotBeforeRun = bootstrap?.settings.autoSnapshotBeforeRun ?? false;
+  const isBusy = !!busyLabel || swarmActive;
+  const [showAllStages, setShowAllStages] = useState(false);
+
+  // 主题跟随系统实时响应
+  useEffect(() => {
+    applyThemeToDom(theme);
+    if (theme !== "system" || !window.matchMedia) return;
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const listener = () => applyThemeToDom("system");
+    mq.addEventListener("change", listener);
+    return () => mq.removeEventListener("change", listener);
+  }, [theme]);
 
   useEffect(() => {
     if (!busyLabel && !swarmActive) {
@@ -122,53 +202,81 @@ export const App: React.FC = () => {
     return () => window.clearInterval(id);
   }, [busyLabel, swarmActive]);
 
-  const refreshPlannerMem = useCallback(async (forceProfile = false) => {
-    try {
-      setPlannerMemory(await api.getPlannerMemory(forceProfile));
-    } catch {
-      // ignore non-critical profile error
-    }
-  }, []);
-
-  const loadWorkspaceDetails = useCallback(async (dir: string) => {
-    const ws = await api.openWorkspace(dir);
-    setWorkspace(ws);
-    setTaskDraft(ws.taskMd);
-    setHideGitGuideThisSession(false);
-
-    const firstDoc =
-      ws.docFiles.find((f) => f.isMarkdown && !f.relPath.startsWith(".agent/")) ?? ws.docFiles[0];
-    if (firstDoc) {
-      setSelectedDocPath(firstDoc.relPath);
-    } else {
-      setSelectedDocPath("");
-      setSelectedDocContent("");
-    }
-
-    setDiffLoading(true);
-    try {
-      setDiffInfo(await api.getWorkspaceDiff(dir, "HEAD"));
-    } finally {
-      setDiffLoading(false);
-    }
-  }, []);
+  const activeSession = useMemo(() => {
+    return sessions.find((s) => s.id === activeSessionId) ?? sessions[0] ?? null;
+  }, [sessions, activeSessionId]);
 
   useEffect(() => {
-    let active = true;
+    chatEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+  }, [activeSession?.messages.length, liveLines.length, swarmLanes.length]);
+
+  const refreshHubs = useCallback(async (projDir?: string, triggerSyncIfEmpty = false) => {
+    try {
+      let [mem, sk] = await Promise.all([
+        api.getMemoryHubState(projDir),
+        api.getSkillsHub(projDir),
+      ]);
+      if (triggerSyncIfEmpty && mem.totalMessages <= 5) {
+        mem = await api.syncCrossMemory(projDir);
+      }
+      setMemoryHub(mem);
+      setSkillsHub(sk);
+    } catch {
+      // ignore non-critical hub refresh errors
+    }
+  }, []);
+
+  const loadWorkspaceDetails = useCallback(
+    async (dir: string) => {
+      const ws = await api.openWorkspace(dir);
+      setWorkspace(ws);
+      const firstDoc =
+        ws.docFiles.find((f) => f.isMarkdown && !f.relPath.startsWith(".agent/")) ??
+        ws.docFiles[0];
+      setSelectedDocPath(firstDoc?.relPath ?? "");
+
+      const loadedSessions = await api.listChatSessions(ws.projectDir);
+      if (loadedSessions.length > 0) {
+        setSessions(loadedSessions);
+        setActiveSessionId(loadedSessions[0].id);
+        setActiveStage(loadedSessions[0].activeStage || "plan");
+      } else {
+        const fresh = makeEmptySession(ws.projectDir);
+        setSessions([fresh]);
+        setActiveSessionId(fresh.id);
+        setActiveStage("plan");
+      }
+
+      setDiffLoading(true);
+      try {
+        setDiffInfo(await api.getWorkspaceDiff(ws.projectDir, "HEAD"));
+      } finally {
+        setDiffLoading(false);
+      }
+
+      await refreshHubs(ws.projectDir, true);
+    },
+    [refreshHubs]
+  );
+
+  useEffect(() => {
+    let mounted = true;
     (async () => {
       try {
         const boot = await api.getBootstrapState();
-        if (!active) return;
+        if (!mounted) return;
         setBootstrap(boot);
-        document.documentElement.setAttribute("data-theme", boot.settings.theme);
-        await refreshPlannerMem(false);
+        applyThemeToDom(boot.settings.theme);
 
-        if (window.innerWidth <= 1024) {
-          setDrawerOpen(false);
+        if (window.innerWidth <= 960) {
+          setSidebarOpen(false);
         }
 
-        if (!api.isTauriRuntime() && boot.settings.recentProjects[0]) {
+        // 启动时静默刷新记忆/Skills 状态，并自动打开最近项目
+        if (boot.settings.recentProjects[0]) {
           await loadWorkspaceDetails(boot.settings.recentProjects[0]);
+        } else {
+          await refreshHubs(undefined);
         }
       } catch (e) {
         showToast(`初始化失败：${String(e)}`);
@@ -178,9 +286,8 @@ export const App: React.FC = () => {
     let prevWidth = window.innerWidth;
     const onResize = () => {
       const w = window.innerWidth;
-      if (prevWidth > 1024 && w <= 1024) {
-        setDrawerOpen(false);
-      }
+      if (prevWidth > 960 && w <= 960) setSidebarOpen(false);
+      if (prevWidth <= 960 && w > 960) setSidebarOpen(true);
       prevWidth = w;
     };
     window.addEventListener("resize", onResize);
@@ -188,7 +295,10 @@ export const App: React.FC = () => {
     let unlistenLog: (() => void) | null = null;
     api
       .subscribeWorkerLogs((ev: StreamLogEvent) => {
-        setLiveLogs((prev) => [...prev.slice(-120), `[${ev.stream}] ${ev.line}`]);
+        setLiveLines((prev) => {
+          const prefix = ev.stream === "status" ? "› " : "";
+          return [...prev.slice(-240), `${prefix}${ev.line}`];
+        });
       })
       .then((fn) => {
         unlistenLog = fn;
@@ -212,34 +322,60 @@ export const App: React.FC = () => {
       });
 
     return () => {
-      active = false;
+      mounted = false;
       window.removeEventListener("resize", onResize);
       if (unlistenLog) unlistenLog();
       if (unlistenSwarm) unlistenSwarm();
     };
-  }, [loadWorkspaceDetails, refreshPlannerMem, showToast]);
+  }, [loadWorkspaceDetails, refreshHubs, showToast]);
 
-  const theme: ThemeMode = bootstrap?.settings.theme === "dark" ? "dark" : "light";
-  const workflowMode: WorkflowMode = bootstrap?.settings.workflowMode ?? "rigorous";
-  const roles: RoleAssignment = bootstrap?.settings.roles ?? DEFAULT_ROLES;
-  const autoSnapshotBeforeRun = bootstrap?.settings.autoSnapshotBeforeRun ?? false;
-  const dismissedTips = bootstrap?.settings.dismissedTips ?? [];
-  const showCostTip = !dismissedTips.includes("role_cost_tip");
-  const isBusy = !!busyLabel || swarmActive;
+  const persistSessionUpdate = useCallback(
+    async (nextSession: ChatSession) => {
+      setSessions((prev) => [nextSession, ...prev.filter((s) => s.id !== nextSession.id)]);
+      setActiveSessionId(nextSession.id);
+      try {
+        const saved = await api.saveChatSession(nextSession);
+        setSessions(saved);
+      } catch {
+        // local state already updated
+      }
+    },
+    []
+  );
 
-  const persistPrefs = async (
-    nextRoles: RoleAssignment,
-    nextMode: WorkflowMode,
-    nextTheme: ThemeMode,
-    nextAutoSnap?: boolean
-  ) => {
-    const updated = await api.updatePreferences(nextRoles, nextMode, nextTheme, nextAutoSnap);
+  const persistPreferences = async (patch: {
+    roles?: RoleAssignment;
+    theme?: ThemeMode;
+    experienceMode?: ExperienceMode;
+    autoRetryTransient?: boolean;
+    opencodeIsolatePlugins?: boolean;
+    autoSnapshotBeforeRun?: boolean;
+  }) => {
+    const nextRoles = patch.roles ?? roles;
+    const nextTheme = patch.theme ?? theme;
+    const nextExp = patch.experienceMode ?? experienceMode;
+    const nextRetry = patch.autoRetryTransient ?? autoRetryTransient;
+    const nextIsolateOc = patch.opencodeIsolatePlugins ?? opencodeIsolatePlugins;
+    const nextSnap = patch.autoSnapshotBeforeRun ?? autoSnapshotBeforeRun;
+    const updated = await api.updatePreferences(
+      nextRoles,
+      workflowMode,
+      nextTheme,
+      nextSnap,
+      nextExp,
+      nextRetry,
+      nextIsolateOc
+    );
     setBootstrap(updated);
-    document.documentElement.setAttribute("data-theme", nextTheme);
+    applyThemeToDom(nextTheme);
   };
 
-  const handleDismissCostTip = async () => {
-    setBootstrap(await api.dismissTip("role_cost_tip"));
+  const handleCycleTheme = async () => {
+    const next: ThemeMode = theme === "system" ? "dark" : theme === "dark" ? "light" : "system";
+    await persistPreferences({ theme: next });
+    showToast(
+      next === "system" ? "主题已切换：跟随系统" : next === "dark" ? "主题已切换：深邃暗色" : "主题已切换：暖纸浅色"
+    );
   };
 
   const handlePickFolder = async () => {
@@ -248,39 +384,62 @@ export const App: React.FC = () => {
     try {
       await loadWorkspaceDetails(picked);
       setBootstrap(await api.getBootstrapState());
-      await refreshPlannerMem(false);
-      setDelivery(null);
-      setActiveHistoryId(null);
-      setPlanProposal(null);
-      setCrossReview(null);
       setSelectedContextFiles([]);
-      setStageStep(1);
-      showToast(`已切换至项目：${picked.split(/[\\/]/).filter(Boolean).pop()}`);
+      showToast(`已打开项目：${picked.split(/[\\/]/).filter(Boolean).pop()}`);
     } catch (e) {
       showToast(`打开项目失败：${String(e)}`);
     }
   };
 
-  const handleRefresh = async () => {
-    if (!workspace) return;
-    await loadWorkspaceDetails(workspace.projectDir);
-    setBootstrap(await api.getBootstrapState());
-    await refreshPlannerMem(false);
-    showToast("已刷新工作区状态");
+  const handleOpenManualPath = async (ev: React.FormEvent) => {
+    ev.preventDefault();
+    if (!manualPath.trim()) return;
+    try {
+      await loadWorkspaceDetails(manualPath.trim());
+      setBootstrap(await api.getBootstrapState());
+      setShowPathInput(false);
+      setManualPath("");
+      showToast("已切换至指定路径项目");
+    } catch (e) {
+      showToast(`无法打开目录：${String(e)}`);
+    }
   };
 
-  const handleEnableVersionProtection = async () => {
+  const handleNewSession = () => {
     if (!workspace) return;
-    setEnablingGit(true);
-    try {
-      const msg = await api.enableVersionProtection(workspace.projectDir);
-      await loadWorkspaceDetails(workspace.projectDir);
-      showToast(msg);
-    } catch (e) {
-      showToast(`开启失败：${String(e)}`);
-    } finally {
-      setEnablingGit(false);
+    const fresh = makeEmptySession(workspace.projectDir);
+    setSessions((prev) => [fresh, ...prev]);
+    setActiveSessionId(fresh.id);
+    setActiveStage("plan");
+    setLiveLines([]);
+    setSwarmLanes([]);
+    setEditingPlanMsgId(null);
+  };
+
+  const handleDeleteSession = async (sessionId: string) => {
+    if (!workspace) return;
+    const remaining = await api.deleteChatSession(workspace.projectDir, sessionId);
+    if (remaining.length === 0) {
+      const fresh = makeEmptySession(workspace.projectDir);
+      setSessions([fresh]);
+      setActiveSessionId(fresh.id);
+    } else {
+      setSessions(remaining);
+      if (activeSessionId === sessionId) {
+        setActiveSessionId(remaining[0].id);
+      }
     }
+  };
+
+  const handleTogglePin = async (sessionId: string) => {
+    if (!workspace) return;
+    setSessions(await api.toggleChatSessionPin(workspace.projectDir, sessionId));
+  };
+
+  const handleStopActive = async () => {
+    setStopping(true);
+    await api.cancelActiveRun();
+    showToast("正在终止运行中的子进程树…");
   };
 
   const openFilePreview = async (relPath: string) => {
@@ -298,983 +457,1435 @@ export const App: React.FC = () => {
     }
   };
 
-  const openDiffPreview = async () => {
-    if (!workspace) return;
-    setPreviewModal("diff");
+  const refreshDiffAndWorkspace = async (dir: string) => {
+    const ws = await api.openWorkspace(dir);
+    setWorkspace(ws);
     setDiffLoading(true);
     try {
-      setDiffInfo(await api.getWorkspaceDiff(workspace.projectDir, "HEAD"));
+      setDiffInfo(await api.getWorkspaceDiff(dir, "HEAD"));
     } finally {
       setDiffLoading(false);
     }
   };
 
-  const toggleContextFile = (relPath: string) => {
-    setSelectedContextFiles((prev) =>
-      prev.includes(relPath) ? prev.filter((p) => p !== relPath) : [...prev, relPath]
-    );
+  // 构建多轮对话上下文（让策划师/执行人/检查者真正支持在对话框里连续追问和修改）
+  const buildConversationAwareInstruction = (
+    stage: ChatStage,
+    userText: string,
+    sessionMessages: ChatMessage[]
+  ): string => {
+    const recentSameStage = sessionMessages
+      .filter((m) => m.stage === stage && m.content.trim().length > 0)
+      .slice(-4);
+    if (recentSameStage.length === 0) return userText;
+    const transcript = recentSameStage
+      .map((m) => `[${m.role === "user" ? "用户" : stage}]: ${m.content.slice(0, 600)}`)
+      .join("\n\n");
+    return `以下是本轮对话的上下文记录，请基于用户的最新指示继续推进或修改：\n\n${transcript}\n\n---\n用户最新输入：\n${userText}`;
   };
 
-  const handleCancelActive = async () => {
-    setStopping(true);
-    try {
-      await api.cancelActiveRun();
-      showToast("正在急停所有执行中的任务…");
-    } catch {
-      setStopping(false);
-    }
-  };
-
-  const handleRunPlanner = async () => {
-    if (!workspace || !goalInput.trim()) {
-      showToast("请先输入你的想法或目标");
+  // 核心统一发送入口：根据顶部选中的 [ 计划 | 执行 | 检查 ] 直接对话运行
+  const dispatchStageTurn = async (
+    targetStage: ChatStage,
+    rawText: string,
+    options?: { isResume?: boolean }
+  ) => {
+    if (!workspace || isBusy) return;
+    const cleanText = rawText.trim();
+    if (!cleanText && targetStage !== "review") {
+      showToast("请先在底部对话框输入你的想法或指令");
       return;
     }
-    const slot = roles.planner;
-    setBusyLabel(
-      `策划师（${slot.providerId}${slot.effort ? ` · ${slot.effort}` : ""}）正在结合本机画像与长期记忆梳理预期效果与建议…`
-    );
-    setLiveLogs([]);
-    try {
-      const res = await api.runWorker({
-        projectDir: workspace.projectDir,
-        providerId: slot.providerId,
-        model: slot.model,
-        effort: slot.effort,
-        role: "plan",
-        instruction: goalInput.trim(),
-        contextFiles: selectedContextFiles,
-        includeReview: false,
-      });
-      if (res.ok && res.planProposal) {
-        setPlanProposal(res.planProposal);
-        if (res.planProposal.taskMarkdown) {
-          setTaskDraft(res.planProposal.taskMarkdown);
-        }
-        setActiveHistoryId(res.runId);
-        await loadWorkspaceDetails(workspace.projectDir);
-        showToast("策划提案已就绪，并已存入右侧任务历程");
-      } else if (res.cancelled) {
-        showToast("已停止策划任务");
-      } else {
-        showToast(res.error || "策划阶段未完成");
-      }
-      setBootstrap(await api.getBootstrapState());
-    } finally {
-      setBusyLabel(null);
-    }
-  };
 
-  const handleRunBuilder = async (instructionOverride?: string, includeReview = false) => {
-    if (!workspace) return;
-    const text = (instructionOverride ?? goalInput).trim();
-    if (!text && !taskDraft.trim()) {
-      showToast("请先输入目标指令或让策划师起草方案");
-      return;
-    }
-    const slot = roles.builder;
-    setDelivery(null);
-    setBusyLabel(
-      `执行人（${slot.providerId}${slot.effort ? ` · ${slot.effort}` : ""}）正在项目目录中施工…`
-    );
-    setLiveLogs([]);
-    try {
-      if (workflowMode === "rigorous" && taskDraft.trim()) {
-        await api.saveTaskMarkdown(workspace.projectDir, taskDraft);
-      }
-      const res = await api.runWorker({
-        projectDir: workspace.projectDir,
-        providerId: slot.providerId,
-        model: slot.model,
-        effort: slot.effort,
-        role: "implement",
-        instruction: text || "请严格依据 .agent/TASK.md 与 .agent/DECISIONS.md 完成本轮交付。",
-        contextFiles: selectedContextFiles,
-        includeReview,
-      });
-      await loadWorkspaceDetails(workspace.projectDir);
-      setBootstrap(await api.getBootstrapState());
-      await refreshPlannerMem(false);
+    const baseSession = activeSession ?? makeEmptySession(workspace.projectDir);
+    const effectiveInput =
+      cleanText ||
+      (targetStage === "review" ? "请对当前工作区改动执行只读独立审查，按严重程度分级反馈。" : "");
 
-      // 核心修复：执行完立刻切到清晰的「交付成果汇报卡」，绝不让用户迷茫误点重跑！
-      setActiveHistoryId(res.runId);
-      setDelivery({
-        historyId: res.runId,
-        kind: "single",
-        accepted: false,
-        ok: res.ok,
-        cancelled: res.cancelled,
-        title: "本轮交付已完成",
-        meta: `${res.provider}${res.modelUsed ? ` · ${res.modelUsed}` : ""} · 耗时 ${res.durationSec}s`,
-        goal: text,
-        summary: res.summary,
-        howToUse: res.howToUse,
-        highlights: [],
-        changedFiles: res.changedFiles,
-        snapshotRef: res.snapshotRef,
-        error: res.error,
-        singleRun: res,
-      });
-      setStageStep(2);
-      showToast(
-        res.ok
-          ? `交付完成（耗时 ${res.durationSec}s），请查看下方成果汇报`
-          : res.cancelled
-            ? "已手动停止执行任务"
-            : res.error || "执行未成功"
+    // 发送后立刻清空输入框（修复李沐阳反馈的“发完居然没清空输入框”诡异 UI 问题！）
+    setComposerInput("");
+    setActiveStage(targetStage);
+    setLiveLines([]);
+    setLiveStreamCollapsed(false);
+    setBusyStage(targetStage);
+
+    const userMsg: ChatMessage = {
+      id: `u-${Date.now()}`,
+      role: "user",
+      stage: targetStage,
+      content: options?.isResume ? `↻ 断点续跑：${effectiveInput}` : effectiveInput,
+      provider: "",
+      modelUsed: "",
+      durationSec: 0,
+      ok: true,
+      transientDisconnect: false,
+      changedFiles: [],
+      mountedSkills: [],
+      planProposal: null,
+      howToUse: "",
+      runLogPath: "",
+      timestamp: nowTimeStr(),
+    };
+
+    const nextTitle =
+      baseSession.messages.length === 0
+        ? effectiveInput.replace(/\s+/g, " ").slice(0, 28) || "新对话"
+        : baseSession.title;
+
+    const withUser: ChatSession = {
+      ...baseSession,
+      title: nextTitle,
+      activeStage: targetStage,
+      updatedAt: nowFullStr(),
+      messages: [...baseSession.messages, userMsg],
+    };
+    await persistSessionUpdate(withUser);
+
+    const slot =
+      targetStage === "plan"
+        ? roles.planner
+        : targetStage === "build"
+          ? roles.builder
+          : roles.reviewer;
+
+    const stageLabel =
+      targetStage === "plan"
+        ? `计划 · ${slot.providerId}`
+        : targetStage === "build"
+          ? `执行 · ${slot.providerId}`
+          : `检查 · ${slot.providerId}`;
+    setBusyLabel(stageLabel);
+
+    try {
+      const prompt = buildConversationAwareInstruction(
+        targetStage,
+        effectiveInput,
+        baseSession.messages
       );
+
+      if (targetStage === "review") {
+        const rev = await api.runCrossReview({
+          projectDir: workspace.projectDir,
+          providerId: slot.providerId,
+          model: slot.model,
+          effort: slot.effort,
+          baseRef: "HEAD",
+          extraInstruction: effectiveInput,
+        });
+        const body =
+          rev.reportMarkdown.trim() ||
+          rev.run.outputPreview.trim() ||
+          rev.run.error ||
+          rev.run.summary;
+
+        const replyMsg: ChatMessage = {
+          id: `r-${Date.now()}`,
+          role: "reviewer",
+          stage: "review",
+          content: body,
+          provider: rev.run.provider,
+          modelUsed: rev.run.modelUsed,
+          durationSec: rev.run.durationSec,
+          ok: rev.run.ok,
+          transientDisconnect: rev.run.transientDisconnect,
+          changedFiles: rev.run.changedFiles,
+          mountedSkills: rev.run.mountedSkills,
+          planProposal: null,
+          howToUse: "",
+          runLogPath: rev.run.runLogPath,
+          timestamp: nowTimeStr(),
+        };
+        await persistSessionUpdate({
+          ...withUser,
+          updatedAt: nowFullStr(),
+          messages: [...withUser.messages, replyMsg],
+        });
+      } else {
+        const roleArg = targetStage === "plan" ? "plan" : "implement";
+        const res = await api.runWorker({
+          projectDir: workspace.projectDir,
+          providerId: slot.providerId,
+          model: slot.model,
+          effort: slot.effort,
+          role: roleArg,
+          instruction: prompt,
+          contextFiles: selectedContextFiles,
+          includeReview: targetStage === "build",
+        });
+
+        let body = res.outputPreview.trim() || res.summary;
+        if (!res.ok && res.error) {
+          body = `> **运行未完成**：${res.error}\n\n${body}`;
+        } else if (targetStage === "plan" && experienceMode === "guided" && res.planProposal) {
+          const p = res.planProposal;
+          const parts: string[] = [];
+          if (p.expectedOutcomes.length > 0) {
+            parts.push(`## 预期效果\n${p.expectedOutcomes.map((x) => `- ${x}`).join("\n")}`);
+          }
+          if (p.suggestions.length > 0) {
+            parts.push(`## 策划建议\n${p.suggestions.map((x) => `- ${x}`).join("\n")}`);
+          }
+          if (p.scopeSummary) {
+            parts.push(`## 涉及范围\n${p.scopeSummary}`);
+          }
+          if (parts.length > 0) body = parts.join("\n\n");
+        }
+
+        const replyMsg: ChatMessage = {
+          id: `a-${Date.now()}`,
+          role: targetStage === "plan" ? "planner" : "builder",
+          stage: targetStage,
+          content: body,
+          provider: res.provider,
+          modelUsed: res.modelUsed,
+          durationSec: res.durationSec,
+          ok: res.ok,
+          transientDisconnect: res.transientDisconnect,
+          changedFiles: res.changedFiles,
+          mountedSkills: res.mountedSkills,
+          planProposal: res.planProposal,
+          howToUse: res.howToUse,
+          runLogPath: res.runLogPath,
+          timestamp: nowTimeStr(),
+        };
+        await persistSessionUpdate({
+          ...withUser,
+          updatedAt: nowFullStr(),
+          messages: [...withUser.messages, replyMsg],
+        });
+      }
+
+      await refreshDiffAndWorkspace(workspace.projectDir);
+    } catch (e) {
+      showToast(`执行失败：${String(e)}`);
     } finally {
       setBusyLabel(null);
     }
   };
 
-  const handleSwarmIt = async () => {
-    if (!workspace) return;
-    const text = goalInput.trim() || taskDraft.trim();
-    if (!text) {
-      showToast("请先输入本轮目标，再点击 Swarm It 发动蜂群！");
-      return;
-    }
-
-    // 暴力视觉反馈：触发短暂冲击波脉冲并立刻展开暗炭炽焰蜂群竞技场
-    setSwarmBurstAnim(true);
-    window.setTimeout(() => setSwarmBurstAnim(false), 550);
-
-    setDelivery(null);
+  const handleRunSwarm = async (overrideGoal?: string) => {
+    if (!workspace || isBusy) return;
+    const goal =
+      (overrideGoal ?? composerInput).trim() ||
+      workspace.taskMd.trim() ||
+      "按当前确认方案并行落地并完成验证";
+    setComposerInput("");
+    setActiveStage("build");
     setSwarmLanes([]);
     setSwarmActive(true);
-    setStageStep(2);
+    setBusyLabel(`Swarm ×${swarmLanesCount}`);
+
+    const baseSession = activeSession ?? makeEmptySession(workspace.projectDir);
+    const userMsg: ChatMessage = {
+      id: `u-sw-${Date.now()}`,
+      role: "user",
+      stage: "build",
+      content: `⚡ 启动 Swarm It!（${swarmLanesCount} 路并发执行）：${goal.slice(0, 140)}`,
+      provider: "",
+      modelUsed: "",
+      durationSec: 0,
+      ok: true,
+      transientDisconnect: false,
+      changedFiles: [],
+      mountedSkills: [],
+      planProposal: null,
+      howToUse: "",
+      runLogPath: "",
+      timestamp: nowTimeStr(),
+    };
+    const withUser: ChatSession = {
+      ...baseSession,
+      title: baseSession.messages.length === 0 ? `Swarm: ${goal.slice(0, 22)}` : baseSession.title,
+      activeStage: "build",
+      updatedAt: nowFullStr(),
+      messages: [...baseSession.messages, userMsg],
+    };
+    await persistSessionUpdate(withUser);
 
     try {
-      if (workflowMode === "rigorous" && taskDraft.trim()) {
-        await api.saveTaskMarkdown(workspace.projectDir, taskDraft);
-      }
       const res = await api.runSwarm({
         projectDir: workspace.projectDir,
         laneCount: swarmLanesCount,
-        instruction: text,
+        instruction: goal,
         contextFiles: selectedContextFiles,
       });
-      await loadWorkspaceDetails(workspace.projectDir);
-      setBootstrap(await api.getBootstrapState());
-      await refreshPlannerMem(false);
-
-      setActiveHistoryId(res.swarmId);
-      setDelivery({
-        historyId: res.swarmId,
-        kind: "swarm",
-        accepted: false,
+      const body = [
+        `### ${res.combinedSummary}`,
+        ...res.highlights.map((h) => `- ${h}`),
+      ].join("\n");
+      const replyMsg: ChatMessage = {
+        id: `a-sw-${Date.now()}`,
+        role: "builder",
+        stage: "build",
+        content: body,
+        provider: `swarm ×${res.totalLanes}`,
+        modelUsed: "",
+        durationSec: res.totalDurationSec,
         ok: res.ok,
-        cancelled: res.cancelled,
-        title: `蜂群 ×${res.totalLanes} 协同交付完成`,
-        meta: `成功 ${res.succeededLanes}/${res.totalLanes} 路 · 总耗时 ${res.totalDurationSec}s`,
-        goal: text,
-        summary: res.combinedSummary,
-        howToUse: res.howToUse,
-        highlights: res.highlights,
+        transientDisconnect: false,
         changedFiles: res.changedFiles,
-        snapshotRef: null,
-        error: res.ok || res.cancelled ? null : res.combinedSummary,
-        swarmRun: res,
+        mountedSkills: [],
+        planProposal: null,
+        howToUse: res.howToUse,
+        runLogPath: res.lanes[0]?.runLogPath ?? "",
+        timestamp: nowTimeStr(),
+      };
+      await persistSessionUpdate({
+        ...withUser,
+        updatedAt: nowFullStr(),
+        messages: [...withUser.messages, replyMsg],
       });
-      showToast(res.combinedSummary);
+      await refreshDiffAndWorkspace(workspace.projectDir);
     } catch (e) {
-      showToast(`蜂群启动失败：${String(e)}`);
+      showToast(`蜂群执行失败：${String(e)}`);
     } finally {
       setSwarmActive(false);
-    }
-  };
-
-  const handleAcceptDelivery = async () => {
-    if (!workspace) return;
-    try {
-      const msg = await api.acceptDelivery(
-        workspace.projectDir,
-        delivery?.summary ?? "",
-        delivery?.historyId ?? activeHistoryId ?? undefined
-      );
-      setDelivery((prev) =>
-        prev
-          ? { ...prev, accepted: true }
-          : {
-              kind: "single",
-              accepted: true,
-              ok: true,
-              cancelled: false,
-              title: "已确认满意结项",
-              meta: "用户验收通过",
-              summary: "你已确认对当前项目成果非常满意，本轮交付正式结项。",
-              highlights: [],
-              changedFiles: workspace.changedFiles,
-              snapshotRef: null,
-              error: null,
-            }
-      );
-      setReviewItems([]);
-      setStageStep(2);
-      await loadWorkspaceDetails(workspace.projectDir);
-      await refreshPlannerMem(false);
-      showToast(msg);
-    } catch (e) {
-      showToast(`验收归档失败：${String(e)}`);
-    }
-  };
-
-  const handleInspectHistory = (rec: HistoryRecord) => {
-    setActiveHistoryId(rec.id);
-    if (rec.kind === "plan" && rec.planProposal) {
-      setGoalInput(rec.goal);
-      setPlanProposal(rec.planProposal);
-      setDelivery(null);
-      setStageStep(1);
-      showToast(`已载入历史策划提案：${rec.title}`);
-      return;
-    }
-    setDelivery({
-      historyId: rec.id,
-      kind: rec.kind === "swarm" ? "swarm" : "single",
-      accepted: rec.accepted,
-      ok: rec.ok,
-      cancelled: rec.cancelled,
-      title: rec.kind === "swarm" ? "历史蜂群交付成果" : rec.kind === "review" ? "历史交叉审查记录" : "历史交付成果",
-      meta: `${rec.timestamp} · ${rec.provider}${rec.durationSec ? ` · ${rec.durationSec}s` : ""}`,
-      goal: rec.goal,
-      summary: rec.summary,
-      howToUse: rec.howToUse,
-      highlights: rec.highlights,
-      changedFiles: rec.changedFiles,
-      snapshotRef: rec.snapshotRef,
-      error: rec.error,
-    });
-    setStageStep(2);
-    if (window.innerWidth <= 1024) {
-      setDrawerOpen(false);
-    }
-  };
-
-  const handleContinueOptimizeFromHistory = (rec: HistoryRecord) => {
-    setActiveHistoryId(rec.id);
-    if (rec.changedFiles.length > 0) {
-      setSelectedContextFiles(rec.changedFiles);
-    }
-    if (workflowMode === "rigorous") {
-      setGoalInput(rec.goal || rec.title);
-      setStageStep(3);
-      showToast(`已关联「${rec.title}」，请在下方填写新优化意见，将新开干净上下文执行`);
-    } else {
-      setDelivery(null);
-      setGoalInput(`基于此前成果「${rec.title}」继续优化：`);
-      showToast(`已带入「${rec.title}」及涉及文件，请补充优化方向`);
-    }
-    if (window.innerWidth <= 1024) {
-      setDrawerOpen(false);
-    }
-  };
-
-  const handleStartNewTask = () => {
-    setDelivery(null);
-    setActiveHistoryId(null);
-    setPlanProposal(null);
-    setCrossReview(null);
-    setGoalInput("");
-    setReviewItems([]);
-    setStageStep(1);
-  };
-
-  const handleRunCleanRevision = async () => {
-    if (!workspace || reviewItems.length === 0) return;
-    try {
-      const prepared = await api.prepareRevision(workspace.projectDir, reviewItems, keepItems, []);
-      showToast(`已写入修改单 #${prepared.roundNumber}，正在派发空白上下文工人…`);
-      await handleRunBuilder(
-        "请严格逐条完成 .agent/REVIEW.md 中的待修改清单，严禁改动「已确认保留」部分。",
-        true
-      );
-      setReviewItems([]);
-    } catch (e) {
-      showToast(`干净返工启动失败：${String(e)}`);
-    }
-  };
-
-  const handleRunCrossReview = async (extraInstruction: string) => {
-    if (!workspace) return;
-    const slot = roles.reviewer;
-    setBusyLabel(
-      `检查者（${slot.providerId}${slot.effort ? ` · ${slot.effort}` : ""}）正在只读复核改动…`
-    );
-    setLiveLogs([]);
-    try {
-      const res = await api.runCrossReview({
-        projectDir: workspace.projectDir,
-        providerId: slot.providerId,
-        model: slot.model,
-        effort: slot.effort,
-        baseRef: "HEAD",
-        extraInstruction,
-      });
-      setCrossReview(res);
-      setBootstrap(await api.getBootstrapState());
-      if (res.run.cancelled) {
-        showToast("已停止审查任务");
-      } else {
-        showToast(res.run.ok ? "独立交叉审查完成" : res.run.error || "交叉审查失败");
-      }
-    } finally {
       setBusyLabel(null);
     }
   };
 
-  const handlePromoteFinding = (text: string) => {
-    setReviewItems((prev) => (prev.includes(text) ? prev : [...prev, text]));
-    setStageStep(3);
-    showToast("已加入本轮修改清单");
+  const handleSaveInlinePlan = async (msgId: string) => {
+    if (!workspace || !activeSession) return;
+    await api.saveTaskMarkdown(workspace.projectDir, planEditDraft);
+    const updatedMsgs = activeSession.messages.map((m) =>
+      m.id === msgId && m.planProposal
+        ? { ...m, planProposal: { ...m.planProposal, taskMarkdown: planEditDraft } }
+        : m
+    );
+    await persistSessionUpdate({ ...activeSession, messages: updatedMsgs, updatedAt: nowFullStr() });
+    setWorkspace(await api.openWorkspace(workspace.projectDir));
+    setEditingPlanMsgId(null);
+    showToast("已保存修改后的执行计划（TASK.md），随时可交给执行人");
   };
 
-  const handleRestoreSnapshot = async (snapshotRef: string) => {
+  const handleDistillToSkill = async () => {
+    if (!activeSession) return;
+    const files = Array.from(
+      new Set(activeSession.messages.flatMap((m) => m.changedFiles))
+    );
+    const draft = await api.distillSkillDraft(
+      activeSession.title,
+      activeSession.messages,
+      files
+    );
+    setSkillDraft(draft);
+    setSkillsModalOpen(true);
+  };
+
+  const handleEnableGit = async () => {
     if (!workspace) return;
+    setEnablingGit(true);
     try {
-      const msg = await api.restoreSnapshot(workspace.projectDir, snapshotRef);
-      await loadWorkspaceDetails(workspace.projectDir);
+      const msg = await api.enableVersionProtection(workspace.projectDir);
+      await refreshDiffAndWorkspace(workspace.projectDir);
       showToast(msg);
     } catch (e) {
-      showToast(`回滚失败：${String(e)}`);
+      showToast(`开启失败：${String(e)}`);
+    } finally {
+      setEnablingGit(false);
     }
   };
 
-  const providerStatuses = bootstrap?.providerStatuses ?? [];
-  const recentProjects = bootstrap?.settings.recentProjects ?? [];
+  const handleManualSnapshot = async () => {
+    if (!workspace) return;
+    try {
+      const snap = await api.createManualSnapshot(workspace.projectDir, "手动快照");
+      await refreshDiffAndWorkspace(workspace.projectDir);
+      showToast(`已留存快照：${snap.label}`);
+    } catch (e) {
+      showToast(String(e));
+    }
+  };
 
-  const filteredDocFiles = (workspace?.docFiles ?? [])
-    .filter((f) => !f.relPath.startsWith(".agent/"))
-    .filter((f) => {
-      const q = fileQuery.trim().toLowerCase();
-      if (!q) return true;
-      return (
-        f.displayTitle.toLowerCase().includes(q) ||
-        f.relPath.toLowerCase().includes(q)
-      );
-    });
+  const providerLabel = (slot: { providerId: string; model: string }) => {
+    const modelShort = slot.model ? slot.model.split("/").pop() : "";
+    return modelShort ? `${slot.providerId} · ${modelShort}` : slot.providerId;
+  };
 
-  // 当刚交付完成且用户停留在「执行改动」阶段（或直达模式）时，主舞台直接突出展示交付汇报卡，避免重复误点执行
-  const showDeliveryAsPrimary =
-    !!delivery && !isBusy && (workflowMode === "quick" || stageStep === 2);
+  const filteredDocFiles = useMemo(() => {
+    const list = workspace?.docFiles ?? [];
+    const q = fileQuery.trim().toLowerCase();
+    if (!q) return list.slice(0, 40);
+    return list
+      .filter(
+        (f) =>
+          f.relPath.toLowerCase().includes(q) || f.displayTitle.toLowerCase().includes(q)
+      )
+      .slice(0, 40);
+  }, [workspace?.docFiles, fileQuery]);
+
+  const composerPlaceholder =
+    activeStage === "plan"
+      ? "① 计划对话框：描述需求，或直接对当前方案提修改意见（Enter 发送，Shift+Enter 换行）…"
+      : activeStage === "build"
+        ? "② 执行对话框：给执行人下达具体修改指令、补充约束，或触发 Swarm 并发…"
+        : "③ 检查对话框：指定审查重点（留空直接发送将全面审查当前 Git Diff）…";
+
+  const stageCounts = useMemo(() => {
+    const msgs = activeSession?.messages ?? [];
+    return {
+      plan: msgs.filter((m) => m.stage === "plan" && m.role !== "user").length,
+      build: msgs.filter((m) => m.stage === "build" && m.role !== "user").length,
+      review: msgs.filter((m) => m.stage === "review" && m.role !== "user").length,
+    };
+  }, [activeSession?.messages]);
+
+  const visibleMessages = useMemo(() => {
+    const msgs = activeSession?.messages ?? [];
+    if (showAllStages) return msgs;
+    return msgs.filter((m) => m.stage === activeStage);
+  }, [activeSession?.messages, activeStage, showAllStages]);
+
+  const latestVisibleAgentMsgId = useMemo(() => {
+    for (let i = visibleMessages.length - 1; i >= 0; i--) {
+      if (visibleMessages[i].role !== "user") return visibleMessages[i].id;
+    }
+    return null;
+  }, [visibleMessages]);
 
   return (
-    <div className="app-shell">
-      <TopBar
-        workspace={workspace}
-        recentProjects={recentProjects}
-        roles={roles}
-        providerStatuses={providerStatuses}
-        workflowMode={workflowMode}
-        theme={theme}
-        drawerOpen={drawerOpen}
-        onPickFolder={handlePickFolder}
-        onSelectRecent={(dir) => loadWorkspaceDetails(dir)}
-        onRefreshWorkspace={handleRefresh}
-        onChangeWorkflowMode={(mode) => persistPrefs(roles, mode, theme)}
-        onOpenRoleModal={() => setRoleModalOpen(true)}
-        onToggleDrawer={() => setDrawerOpen((v) => !v)}
-        onToggleTheme={() => persistPrefs(roles, workflowMode, theme === "light" ? "dark" : "light")}
-      />
+    <div className="workbench-shell">
+      {/* 移动端侧栏遮罩 */}
+      {sidebarOpen && (
+        <div
+          className="sidebar-mobile-backdrop"
+          onClick={() => setSidebarOpen(false)}
+          aria-hidden="true"
+        />
+      )}
 
-      <div className="workspace-body">
-        <main className="main-scroll">
-          {!workspace ? (
+      {/* ---------------- 左侧栏（项目 + 历史会话 + 跨端记忆 + Skills + 设置） ---------------- */}
+      <aside className={`workbench-sidebar ${sidebarOpen ? "open" : "closed"}`}>
+        <div className="sidebar-brand">
+          <div className="brand-mark">
+            <span className="brand-icon">
+              V<span className="brand-dot" />
+            </span>
+            <div>
+              <div style={{ fontSize: 14, fontWeight: 700, lineHeight: 1.2 }}>Vidar</div>
+              <div className="muted-text" style={{ fontSize: 10.5 }}>
+                多 Agent 统一大脑 · v0.2
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            className="btn btn-ghost btn-icon sidebar-close-mobile"
+            onClick={() => setSidebarOpen(false)}
+            aria-label="收起侧边栏"
+          >
+            <X size={15} />
+          </button>
+        </div>
+
+        {/* 项目选择器 */}
+        <div className="sidebar-section">
+          <div className="row-gap">
+            <button
+              type="button"
+              className="btn"
+              style={{ flex: 1, justifyContent: "flex-start", minWidth: 0 }}
+              onClick={() => void handlePickFolder()}
+              title={workspace?.projectDir || "选择本地项目文件夹"}
+            >
+              <FolderOpen size={14} style={{ color: "var(--accent)", flexShrink: 0 }} />
+              <span className="truncate">
+                {workspace ? workspace.projectName : "选择项目文件夹…"}
+              </span>
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost btn-icon"
+              onClick={() => setShowPathInput((v) => !v)}
+              title="手动粘贴项目路径（Linux / 快捷切换）"
+              aria-label="手动输入路径"
+            >
+              <Edit3 size={13} />
+            </button>
+          </div>
+
+          {showPathInput && (
+            <form onSubmit={handleOpenManualPath} className="row-gap" style={{ marginTop: 6 }}>
+              <input
+                className="field-input mono-text"
+                style={{ padding: "5px 8px", fontSize: 11.5 }}
+                placeholder="粘贴本地目录绝对路径…"
+                value={manualPath}
+                onChange={(e) => setManualPath(e.target.value)}
+              />
+              <button type="submit" className="btn btn-primary btn-sm">
+                打开
+              </button>
+            </form>
+          )}
+
+          {workspace && (
+            <button
+              type="button"
+              className="btn btn-primary"
+              style={{ width: "100%", marginTop: 8 }}
+              onClick={handleNewSession}
+            >
+              <Plus size={14} />
+              新建对话
+            </button>
+          )}
+        </div>
+
+        {/* 历史会话列表 */}
+        <div className="sidebar-sessions">
+          <div className="section-label" style={{ padding: "0 6px 6px" }}>
+            <History size={11} style={{ verticalAlign: "-1px", marginRight: 4 }} />
+            项目对话历史（{sessions.length}）
+          </div>
+          {sessions.length === 0 ? (
+            <div className="muted-text" style={{ fontSize: 12, padding: "12px 8px" }}>
+              选择项目后即可开始对话并自动留存历史。
+            </div>
+          ) : (
+            sessions.map((s) => (
+              <div
+                key={s.id}
+                className={`session-nav-item ${activeSession?.id === s.id ? "active" : ""}`}
+              >
+                <button
+                  type="button"
+                  className="session-nav-main"
+                  onClick={() => {
+                    setActiveSessionId(s.id);
+                    setActiveStage(s.activeStage || "plan");
+                    if (window.innerWidth <= 960) setSidebarOpen(false);
+                  }}
+                >
+                  <div className="truncate" style={{ fontSize: 12.5, fontWeight: 500 }}>
+                    {s.pinned ? "📌 " : ""}
+                    {s.title}
+                  </div>
+                  <div className="muted-text" style={{ fontSize: 10.5 }}>
+                    {s.messages.length} 条消息 · {s.updatedAt.slice(5, 16)}
+                  </div>
+                </button>
+                <div className="session-nav-actions">
+                  <button
+                    type="button"
+                    className="icon-tiny"
+                    onClick={() => void handleTogglePin(s.id)}
+                    title={s.pinned ? "取消置顶" : "置顶"}
+                    aria-label="置顶会话"
+                  >
+                    <Pin size={11} />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-tiny"
+                    onClick={() => void handleDeleteSession(s.id)}
+                    title="删除会话"
+                    aria-label="删除会话"
+                  >
+                    <Trash2 size={11} />
+                  </button>
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+
+        {/* 底部打破壁垒核心入口：跨端记忆中心 + 统一 Skills 中心 + 设置 */}
+        <div className="sidebar-footer">
+          <button
+            type="button"
+            className="sidebar-hub-btn"
+            onClick={() => {
+              setMemoryModalOpen(true);
+              if (!memoryHub || memoryHub.totalMessages <= 5) {
+                void api.syncCrossMemory(workspace?.projectDir).then(setMemoryHub).catch(() => {});
+              }
+            }}
+          >
+            <span className="row-gap">
+              <Brain size={15} style={{ color: "var(--accent)" }} />
+              <span>跨端记忆与压缩</span>
+            </span>
+            <span className="badge">{memoryHub?.totalMessages ?? 0}</span>
+          </button>
+
+          <button
+            type="button"
+            className="sidebar-hub-btn"
+            onClick={() => {
+              setSkillDraft(null);
+              setSkillsModalOpen(true);
+            }}
+          >
+            <span className="row-gap">
+              <Puzzle size={15} style={{ color: "var(--accent)" }} />
+              <span>统一 Skills 中心</span>
+            </span>
+            <span className="badge">{skillsHub?.skills.length ?? 0}</span>
+          </button>
+
+          <button
+            type="button"
+            className="sidebar-hub-btn"
+            onClick={() => setRoleModalOpen(true)}
+          >
+            <span className="row-gap">
+              <Settings size={15} />
+              <span>角色模型与偏好</span>
+            </span>
+            <SlidersHorizontal size={12} className="muted-text" />
+          </button>
+        </div>
+      </aside>
+
+      {/* ---------------- 主工作区（顶部 计划/执行/检查 + 中部透明对话流 + 底部对话框） ---------------- */}
+      <main className="workbench-main">
+        {/* 顶部栏：三枚核心阶段块 + 工具快捷按钮 */}
+        <header className="stage-topbar">
+          <div className="stage-topbar-left">
+            <button
+              type="button"
+              className="btn btn-ghost btn-icon"
+              onClick={() => setSidebarOpen((v) => !v)}
+              aria-label="切换左侧边栏"
+              title="切换侧边栏"
+            >
+              <Menu size={16} />
+            </button>
+
+            {/* 严格顺序三权阶段切换：1 计划 → 2 执行 → 3 检查 */}
+            <nav className="stage-switcher" aria-label="三权阶段切换">
+              {(
+                [
+                  {
+                    id: "plan" as const,
+                    step: "1",
+                    label: "计划",
+                    done: stageCounts.plan > 0,
+                    icon: Compass,
+                    meta: providerLabel(roles.planner),
+                  },
+                  {
+                    id: "build" as const,
+                    step: "2",
+                    label: "执行",
+                    done: stageCounts.build > 0,
+                    icon: Play,
+                    meta: providerLabel(roles.builder),
+                  },
+                  {
+                    id: "review" as const,
+                    step: "3",
+                    label: "检查",
+                    done: stageCounts.review > 0,
+                    icon: ShieldCheck,
+                    meta: providerLabel(roles.reviewer),
+                  },
+                ] as const
+              ).map((st) => {
+                const Icon = st.icon;
+                const active = activeStage === st.id;
+                return (
+                  <button
+                    key={st.id}
+                    type="button"
+                    className={`stage-pill-btn ${active ? "active" : ""}`}
+                    onClick={() => {
+                      setActiveStage(st.id);
+                      setShowAllStages(false);
+                    }}
+                  >
+                    {st.done ? (
+                      <Check size={13} style={{ color: "var(--ok-fg)" }} />
+                    ) : (
+                      <Icon size={13} />
+                    )}
+                    <span className="stage-pill-title">
+                      {st.step} {st.label}
+                    </span>
+                    <span className="stage-pill-meta mono-text">{st.meta}</span>
+                  </button>
+                );
+              })}
+            </nav>
+          </div>
+
+          <div className="stage-topbar-right">
+            <button
+              type="button"
+              className="btn btn-sm hide-xs"
+              onClick={() =>
+                void persistPreferences({
+                  experienceMode: experienceMode === "developer" ? "guided" : "developer",
+                })
+              }
+              title="切换开发者透明模式 / 省心白话模式"
+            >
+              {experienceMode === "developer" ? "开发者模式" : "省心模式"}
+            </button>
+
+            {workspace && (
+              <>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => setPreviewModal("diff")}
+                  title="查看工作区 Diff 与改动文件（大目录自动折叠）"
+                >
+                  <Code2 size={13} />
+                  Diff
+                  {workspace.changedFiles.length > 0 && (
+                    <span className="badge badge-accent" style={{ padding: "0 5px", fontSize: 10 }}>
+                      {workspace.changedFiles.length}
+                    </span>
+                  )}
+                </button>
+
+                {workspace.isGitRepo ? (
+                  <button
+                    type="button"
+                    className="btn btn-sm hide-xs"
+                    onClick={() => void handleManualSnapshot()}
+                    title={`分支 ${workspace.gitBranch} · 手动留存一个本地恢复点`}
+                  >
+                    <GitBranch size={13} />
+                    留快照
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn btn-sm hide-xs"
+                    disabled={enablingGit}
+                    onClick={() => void handleEnableGit()}
+                  >
+                    <ShieldCheck size={13} />
+                    {enablingGit ? "开启中…" : "开启版本保护"}
+                  </button>
+                )}
+              </>
+            )}
+
+            <button
+              type="button"
+              className="btn btn-ghost btn-icon"
+              onClick={() => void handleCycleTheme()}
+              title={`当前主题：${theme === "system" ? "跟随系统" : theme === "dark" ? "暗色" : "浅色"}（点击切换）`}
+              aria-label="切换主题"
+            >
+              {theme === "system" ? (
+                <Monitor size={15} />
+              ) : theme === "dark" ? (
+                <Moon size={15} />
+              ) : (
+                <Sun size={15} />
+              )}
+            </button>
+          </div>
+        </header>
+
+        {/* 中部：未选项目时展示简洁空态，已选项目则进入透明对话流 */}
+        {!workspace ? (
+          <div className="chat-scroll-area">
             <EmptyWorkspace
-              recentProjects={recentProjects}
-              providerStatuses={providerStatuses}
-              onPickFolder={handlePickFolder}
-              onSelectRecent={(dir) => loadWorkspaceDetails(dir)}
+              recentProjects={bootstrap?.settings.recentProjects ?? []}
+              providerStatuses={bootstrap?.providerStatuses ?? []}
+              onPickFolder={() => void handlePickFolder()}
+              onSelectRecent={(dir) => void loadWorkspaceDetails(dir)}
               onOpenRoleModal={() => setRoleModalOpen(true)}
             />
-          ) : (
-            <div className="stage-container">
-              {/* 可关闭的按成本选模型小贴士 */}
-              {showCostTip && (
-                <div className="tip-banner">
-                  <div className="row-between" style={{ alignItems: "center" }}>
-                    <div className="row-gap" style={{ flex: 1 }}>
-                      <Lightbulb size={15} style={{ color: "var(--warn-fg)", flexShrink: 0 }} />
-                      <span style={{ fontSize: 12.5 }}>
-                        <strong>小贴士：</strong>
-                        可按成本搭配角色——<strong>策划师 / 检查者</strong>选旗舰高推理模型把关方向，
-                        <strong>执行人</strong>选高性价比快模型高频施工。
-                      </span>
-                    </div>
-                    <div className="row-gap">
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        onClick={() => setRoleModalOpen(true)}
-                      >
-                        选模型与强度
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-icon"
-                        style={{ width: 26, height: 26 }}
-                        onClick={handleDismissCostTip}
-                        title="关闭且不再提示"
-                        aria-label="关闭成本搭配提示"
-                      >
-                        <X size={13} />
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              {/* 非 Git 普通文件夹通俗提示与一键开启版本保护 */}
-              {!workspace.isGitRepo && !hideGitGuideThisSession && (
-                <div className="paper-card" style={{ borderColor: "var(--accent-border)" }}>
-                  <div className="paper-card-body row-between">
-                    <div style={{ flex: 1, minWidth: 220 }}>
-                      <div className="row-gap" style={{ fontWeight: 600, fontSize: 13.5, marginBottom: 4 }}>
-                        <ShieldCheck size={15} style={{ color: "var(--accent)" }} />
-                        建议为该文件夹开启「本地版本保护」
-                      </div>
-                      <div className="muted-text" style={{ fontSize: 12.5 }}>
-                        不懂 Git 也没关系——开启后每次修改都能清晰看到改动对比，改偏了也能随时回退。全部保存在本地，绝不上传。
-                      </div>
-                    </div>
-                    <div className="row-gap">
-                      <button
-                        type="button"
-                        className="btn btn-primary btn-sm"
-                        disabled={enablingGit}
-                        onClick={handleEnableVersionProtection}
-                      >
-                        {enablingGit ? "开启中…" : "一键开启本地版本保护"}
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-sm"
-                        onClick={() => setHideGitGuideThisSession(true)}
-                      >
-                        暂不需要
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              {/* 三权分立 4 步引导 */}
-              {workflowMode === "rigorous" && (
-                <nav className="stepper" aria-label="三权分立工作阶段">
-                  {(
-                    [
-                      {
-                        num: 1 as StageStep,
-                        label: "策划方案",
-                        sub: `${roles.planner.providerId}${roles.planner.effort ? ` · ${roles.planner.effort}` : ""}`,
-                      },
-                      {
-                        num: 2 as StageStep,
-                        label: delivery ? "交付结果" : "执行改动",
-                        sub: delivery
-                          ? delivery.accepted
-                            ? "已验收结项"
-                            : "待查看交付汇报"
-                          : `${roles.builder.providerId} / Swarm`,
-                      },
-                      { num: 3 as StageStep, label: "满意或返工", sub: "无需修改 / 干净返工" },
-                      {
-                        num: 4 as StageStep,
-                        label: "交叉审查",
-                        sub: `${roles.reviewer.providerId}${roles.reviewer.effort ? ` · ${roles.reviewer.effort}` : ""}`,
-                      },
-                    ] as const
-                  ).map((step) => (
-                    <button
-                      key={step.num}
-                      type="button"
-                      className={`step-tab ${stageStep === step.num ? "active" : ""}`}
-                      onClick={() => setStageStep(step.num)}
-                    >
-                      <span className="step-num">{step.num}</span>
-                      <span className="step-meta">
-                        <span className="step-label">{step.label}</span>
-                        <span className="step-sub">{step.sub}</span>
-                      </span>
-                    </button>
-                  ))}
-                </nav>
-              )}
-
-              {/* Swarm It 暗炭炽焰并发竞技场（点击 Swarm It 立刻展开） */}
-              {swarmActive && swarmLanes.length > 0 && (
-                <SwarmArena
-                  lanes={swarmLanes}
-                  elapsedSec={elapsedSec}
-                  stopping={stopping}
-                  onStopAll={handleCancelActive}
-                />
-              )}
-
-              {/* 实时单路执行进度条（带不限时计时与手动停止） */}
-              {busyLabel && (
-                <div className="stream-bar" role="status" aria-live="polite">
-                  <div className="stream-bar-head">
-                    <span className="row-gap">
-                      <span className="pulse-dot" />
-                      <span>{busyLabel}</span>
-                      <span className="muted-text mono-text" style={{ fontSize: 11.5 }}>
-                        已运行 {elapsedSec}s
-                      </span>
+          </div>
+        ) : (
+          <>
+            <div className="chat-scroll-area">
+              <div className="chat-feed-container">
+                {/* 阶段聚焦提示条：明确当前处于 1计划 / 2执行 / 3检查，可选展开全阶段 */}
+                {(activeSession?.messages.length ?? 0) > 0 && (
+                  <div className="row-between" style={{ padding: "0 2px" }}>
+                    <span className="muted-text" style={{ fontSize: 12 }}>
+                      {showAllStages
+                        ? `当前显示全部阶段（共 ${activeSession?.messages.length ?? 0} 条）`
+                        : activeStage === "plan"
+                          ? `当前视角：① 计划阶段（与 ${roles.planner.providerId} 打磨方案）`
+                          : activeStage === "build"
+                            ? `当前视角：② 执行阶段（由 ${roles.builder.providerId} 单兵或 Swarm 并发落地）`
+                            : `当前视角：③ 检查阶段（由 ${roles.reviewer.providerId} 只读审查 Diff）`}
                     </span>
-                    <div className="row-gap">
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-sm"
-                        onClick={() => setLogsExpanded((v) => !v)}
-                      >
-                        <Terminal size={12} />
-                        {logsExpanded ? "收起过程" : `过程日志 (${liveLogs.length})`}
-                        {logsExpanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-danger-outline btn-sm"
-                        disabled={stopping}
-                        onClick={handleCancelActive}
-                      >
-                        <Square size={11} />
-                        {stopping ? "正在停止…" : "停止任务"}
-                      </button>
-                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      style={{ height: 24, fontSize: 11.5 }}
+                      onClick={() => setShowAllStages((v) => !v)}
+                    >
+                      {showAllStages ? "仅看当前阶段" : "查看全部阶段记录"}
+                    </button>
                   </div>
-                  {logsExpanded && (
-                    <div className="stream-log-box">
-                      {liveLogs.length > 0 ? liveLogs.join("\n") : "等待模型思考与输出…"}
-                    </div>
-                  )}
-                </div>
-              )}
+                )}
 
-              {/* 交付成果汇报卡：执行完立刻居于视觉中心，避免重复误点烧 Token */}
-              {showDeliveryAsPrimary && delivery ? (
-                <DeliveryReportCard
-                  delivery={delivery}
-                  docFiles={workspace.docFiles}
-                  isGitRepo={workspace.isGitRepo}
-                  busy={isBusy}
-                  onAccept={handleAcceptDelivery}
-                  onGoRevision={() => setStageStep(3)}
-                  onGoCrossReview={() => setStageStep(4)}
-                  onOpenFolder={() => void api.openProjectInExplorer(workspace.projectDir)}
-                  onPreviewDiff={() => void openDiffPreview()}
-                  onPreviewFile={(rel) => void openFilePreview(rel)}
-                  onRestoreSnapshot={handleRestoreSnapshot}
-                  onStartNewTask={handleStartNewTask}
-                />
-              ) : (
-                /* 主任务输入 / 批注 / 审查卡片 */
-                <section className="paper-card">
-                  <div className="paper-card-header">
-                    <h2 className="paper-card-title">
-                      {workflowMode === "quick"
-                        ? `直达执行 · ${roles.builder.providerId}`
-                        : stageStep === 1
-                          ? `1. 说出目标，听策划师讲效果与建议`
-                          : stageStep === 2
-                            ? `2. 执行改动 · 单兵或 Swarm 蜂群并发`
-                            : stageStep === 3
-                              ? "3. 满意结项或提出修改意见"
-                              : `4. 独立交叉审查 · ${roles.reviewer.providerId}`}
-                    </h2>
-                    <div className="row-gap">
-                      {!drawerOpen && workspace.history.length > 0 && (
+                {/* 执行阶段若暂无执行记录但已有计划，提供清晰的单一启动入口 */}
+                {activeStage === "build" && visibleMessages.length === 0 && !isBusy && (
+                  <div className="welcome-card">
+                    <div className="row-between" style={{ flexWrap: "wrap", gap: 8 }}>
+                      <div>
+                        <strong style={{ fontSize: 14.5 }}>② 执行阶段就绪 · {roles.builder.providerId}</strong>
+                        <div className="muted-text" style={{ fontSize: 12, marginTop: 2 }}>
+                          可按已确认计划单兵执行，或让 Swarm 自动拆分子任务后用 {swarmLanesCount} 个 {roles.builder.providerId} 并行干活。
+                        </div>
+                      </div>
+                      <div className="row-gap">
                         <button
                           type="button"
-                          className="btn btn-ghost btn-sm"
-                          onClick={() => setDrawerOpen(true)}
-                        >
-                          <Clock size={12} />
-                          历史历程 ({workspace.history.length})
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-sm"
-                        onClick={() => void api.openProjectInExplorer(workspace.projectDir)}
-                        title={workspace.projectDir}
-                      >
-                        <FolderOpen size={12} />
-                        打开目录
-                      </button>
-                      {workspace.changedFiles.length > 0 && (
-                        <button
-                          type="button"
-                          className="btn btn-ghost btn-sm"
-                          onClick={() => void openDiffPreview()}
-                        >
-                          <Code2 size={12} />
-                          查看改动 ({workspace.changedFiles.length})
-                        </button>
-                      )}
-                      {workspace.docFiles.length > 0 && (
-                        <button
-                          type="button"
-                          className="btn btn-ghost btn-sm"
+                          className="btn btn-primary btn-sm"
                           onClick={() =>
-                            void openFilePreview(
-                              selectedDocPath ||
-                                workspace.docFiles.find((f) => !f.relPath.startsWith(".agent/"))
-                                  ?.relPath ||
-                                workspace.docFiles[0].relPath
+                            void dispatchStageTurn(
+                              "build",
+                              "请严格按当前确认的执行计划（TASK.md）完成改动并运行测试验证。"
                             )
                           }
                         >
-                          <BookOpen size={12} />
-                          阅览文档
+                          <Play size={12} />
+                          单兵开始执行
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-accent btn-sm"
+                          onClick={() => void handleRunSwarm()}
+                        >
+                          <Flame size={12} />
+                          Swarm ×{swarmLanesCount} 拆分并发
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* 检查阶段若暂无审查记录，提供一键开始审查入口 */}
+                {activeStage === "review" && visibleMessages.length === 0 && !isBusy && (
+                  <div className="welcome-card">
+                    <div className="row-between" style={{ flexWrap: "wrap", gap: 8 }}>
+                      <div>
+                        <strong style={{ fontSize: 14.5 }}>③ 检查阶段就绪 · {roles.reviewer.providerId}</strong>
+                        <div className="muted-text" style={{ fontSize: 12, marginTop: 2 }}>
+                          由独立检查者只读审阅当前工作区 Git Diff，按 Blockers / Suggestions / Verified 分级汇报。
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        onClick={() => void dispatchStageTurn("review", "")}
+                      >
+                        <ShieldCheck size={12} />
+                        开始独立审查
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* 空会话引导卡（简洁、无 AI 模板感） */}
+                {(!activeSession || activeSession.messages.length === 0) && activeStage === "plan" && !isBusy && (
+                  <div className="welcome-card">
+                    <div className="row-between" style={{ flexWrap: "wrap", gap: 8 }}>
+                      <div>
+                        <h2 style={{ margin: 0, fontSize: 17, fontWeight: 700 }}>
+                          {workspace.projectName}
+                        </h2>
+                        <div className="muted-text" style={{ fontSize: 12.5, marginTop: 2 }}>
+                          已打通 {memoryHub?.totalMessages ?? 0} 条跨端记忆与{" "}
+                          {skillsHub?.skills.length ?? 0} 个统一 Skills · 绝不修改项目根目录{" "}
+                          <code className="mono-text">.gitignore</code>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => void api.openProjectInExplorer(workspace.projectDir)}
+                      >
+                        <FolderOpen size={13} />
+                        打开文件夹
+                      </button>
+                    </div>
+                    <div className="quick-prompts">
+                      <button
+                        type="button"
+                        className="quick-prompt-chip"
+                        onClick={() => {
+                          setActiveStage("plan");
+                          setComposerInput("先通读当前项目结构，帮我制定下一步重构或优化方案。");
+                        }}
+                      >
+                        🧭 让计划师分析架构并出方案
+                      </button>
+                      <button
+                        type="button"
+                        className="quick-prompt-chip"
+                        onClick={() => {
+                          setActiveStage("review");
+                          void dispatchStageTurn("review", "");
+                        }}
+                      >
+                        🛡️ 立即只读检查当前 Git 改动
+                      </button>
+                      <button
+                        type="button"
+                        className="quick-prompt-chip"
+                        onClick={() => setMemoryModalOpen(true)}
+                      >
+                        🧠 同步并检索本机所有 Agent 历史记忆
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* 对话消息流（按当前阶段聚焦，仅在最新一条助手气泡展示清晰主推进操作，告别按钮轰炸） */}
+                {visibleMessages.map((msg) => {
+                  const isUser = msg.role === "user";
+                  const isLatestAgent = !isUser && msg.id === latestVisibleAgentMsgId;
+                  const roleTitle =
+                    msg.role === "user"
+                      ? "你"
+                      : msg.role === "planner"
+                        ? "计划 · 策划师"
+                        : msg.role === "builder"
+                          ? "执行 · 执行人"
+                          : "检查 · 检查者";
+
+                  return (
+                    <article
+                      key={msg.id}
+                      className={`chat-bubble ${isUser ? "chat-bubble-user" : "chat-bubble-agent"}`}
+                    >
+                      <div className="chat-bubble-head">
+                        <div className="row-gap" style={{ flexWrap: "wrap" }}>
+                          <span className={`stage-tag stage-${msg.stage}`}>{roleTitle}</span>
+                          {msg.provider && (
+                            <span className="mono-text muted-text" style={{ fontSize: 11.5 }}>
+                              {msg.provider}
+                              {msg.modelUsed ? ` · ${msg.modelUsed}` : ""}
+                            </span>
+                          )}
+                          {msg.durationSec > 0 && (
+                            <span className="muted-text" style={{ fontSize: 11 }}>
+                              {msg.durationSec.toFixed(1)}s
+                            </span>
+                          )}
+                          {msg.mountedSkills.map((sk) => (
+                            <span key={sk} className="badge badge-ok" style={{ fontSize: 10.5 }}>
+                              Skill: {sk}
+                            </span>
+                          ))}
+                        </div>
+                        <span className="muted-text" style={{ fontSize: 11 }}>
+                          {msg.timestamp}
+                        </span>
+                      </div>
+
+                      <div className="chat-bubble-body">
+                        <MarkdownBlock content={msg.content} />
+                      </div>
+
+                      {/* 怎么使用指引（如果执行人提供了 How To Use） */}
+                      {msg.howToUse && (
+                        <div className="how-to-use-box">
+                          <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
+                            怎么使用（How To Use）
+                          </div>
+                          <MarkdownBlock content={msg.howToUse} />
+                        </div>
+                      )}
+
+                      {/* 本轮改动文件芯片（大数量自动截断防刷屏） */}
+                      {msg.changedFiles.length > 0 && (
+                        <div className="chat-changed-files">
+                          <span className="muted-text" style={{ fontSize: 11.5 }}>
+                            涉及改动（{msg.changedFiles.length}）：
+                          </span>
+                          {msg.changedFiles.slice(0, 8).map((f) => (
+                            <button
+                              key={f}
+                              type="button"
+                              className="badge mono-text clickable-badge"
+                              onClick={() => void openFilePreview(f)}
+                            >
+                              {f}
+                            </button>
+                          ))}
+                          {msg.changedFiles.length > 8 && (
+                            <button
+                              type="button"
+                              className="badge badge-accent clickable-badge"
+                              onClick={() => setPreviewModal("diff")}
+                            >
+                              查看全部 {msg.changedFiles.length} 个文件 →
+                            </button>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Plan 内联直接编辑区 */}
+                      {editingPlanMsgId === msg.id && (
+                        <div className="inline-plan-editor">
+                          <div className="row-between" style={{ marginBottom: 6 }}>
+                            <strong style={{ fontSize: 12 }}>
+                              直接编辑执行计划（将同步写入 .agent/TASK.md）
+                            </strong>
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-sm"
+                              onClick={() => setEditingPlanMsgId(null)}
+                            >
+                              取消
+                            </button>
+                          </div>
+                          <textarea
+                            className="field-input mono-text"
+                            style={{ minHeight: 160, fontSize: 12.5 }}
+                            value={planEditDraft}
+                            onChange={(e) => setPlanEditDraft(e.target.value)}
+                          />
+                          <div className="row-end" style={{ marginTop: 8 }}>
+                            <button
+                              type="button"
+                              className="btn btn-primary btn-sm"
+                              onClick={() => void handleSaveInlinePlan(msg.id)}
+                            >
+                              <Save size={12} />
+                              保存计划
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* 气泡底部上下文操作栏：仅最新一条助手回复展示主推进操作，界面清爽不重复 */}
+                      {isLatestAgent && (
+                        <div className="chat-bubble-actions">
+                          {msg.role === "planner" && (
+                            <>
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                onClick={() => {
+                                  setEditingPlanMsgId(msg.id);
+                                  setPlanEditDraft(
+                                    msg.planProposal?.taskMarkdown || workspace.taskMd || msg.content
+                                  );
+                                }}
+                              >
+                                <Edit3 size={12} />
+                                编辑计划
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-primary btn-sm"
+                                disabled={isBusy}
+                                onClick={() =>
+                                  void dispatchStageTurn(
+                                    "build",
+                                    "请严格按刚才确认的执行计划（TASK.md）落地全部改动并运行测试验证。"
+                                  )
+                                }
+                              >
+                                <Play size={12} />
+                                进入 ② 执行 ({roles.builder.providerId})
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-accent btn-sm"
+                                disabled={isBusy}
+                                onClick={() => void handleRunSwarm(msg.planProposal?.taskMarkdown || msg.content)}
+                              >
+                                <Flame size={12} />
+                                Swarm ×{swarmLanesCount} 拆分并发
+                              </button>
+                            </>
+                          )}
+
+                          {msg.role === "builder" && (
+                            <>
+                              {msg.transientDisconnect && (
+                                <button
+                                  type="button"
+                                  className="btn btn-accent btn-sm"
+                                  disabled={isBusy}
+                                  onClick={() =>
+                                    void dispatchStageTurn(
+                                      "build",
+                                      "上次运行因上游网络瞬时断流中断，请检查工作区已有改动并继续完成剩余部分。",
+                                      { isResume: true }
+                                    )
+                                  }
+                                >
+                                  <RotateCcw size={12} />
+                                  一键断点续跑
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="btn btn-primary btn-sm"
+                                disabled={isBusy}
+                                onClick={() => void dispatchStageTurn("review", "")}
+                              >
+                                <ShieldCheck size={12} />
+                                进入 ③ 检查 ({roles.reviewer.providerId})
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                onClick={() => void handleDistillToSkill()}
+                              >
+                                <Puzzle size={12} />
+                                沉淀为 Skill
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                onClick={async () => {
+                                  const okMsg = await api.acceptDelivery(workspace.projectDir, "");
+                                  showToast(okMsg);
+                                }}
+                              >
+                                <CheckCircle2 size={12} />
+                                确认验收
+                              </button>
+                            </>
+                          )}
+
+                          {msg.role === "reviewer" && (
+                            <>
+                              <button
+                                type="button"
+                                className="btn btn-primary btn-sm"
+                                disabled={isBusy}
+                                onClick={() =>
+                                  void dispatchStageTurn(
+                                    "build",
+                                    `请修复检查者指出的以下问题：\n\n${msg.content.slice(0, 2000)}`
+                                  )
+                                }
+                              >
+                                <Play size={12} />
+                                回到 ② 执行修复
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                onClick={async () => {
+                                  const okMsg = await api.acceptDelivery(workspace.projectDir, "");
+                                  showToast(okMsg);
+                                }}
+                              >
+                                <CheckCircle2 size={12} />
+                                确认验收
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      )}
+                    </article>
+                  );
+                })}
+
+                {/* Swarm 实时通道面板 */}
+                {(swarmActive || swarmLanes.length > 0) && (
+                  <SwarmArena
+                    lanes={swarmLanes}
+                    elapsedSec={elapsedSec}
+                    stopping={stopping}
+                    onStopAll={() => void handleStopActive()}
+                  />
+                )}
+
+                {/* 实时透明流式输出气泡（彻底告别干瞪屏黑盒！） */}
+                {busyLabel && !swarmActive && (
+                  <article className="chat-bubble chat-bubble-agent live-stream-bubble">
+                    <div className="chat-bubble-head">
+                      <div className="row-gap">
+                        <span className="pulse-dot" />
+                        <strong style={{ fontSize: 12.5 }}>{busyLabel} · 实时输出中</strong>
+                        <span className="mono-text muted-text" style={{ fontSize: 11.5 }}>
+                          {elapsedSec}s
+                        </span>
+                      </div>
+                      <div className="row-gap">
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          onClick={() => setLiveStreamCollapsed((v) => !v)}
+                        >
+                          <Terminal size={12} />
+                          {liveStreamCollapsed ? "展开流" : "折叠流"}
+                          {liveStreamCollapsed ? <ChevronDown size={12} /> : <ChevronUp size={12} />}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-danger btn-sm"
+                          disabled={stopping}
+                          onClick={() => void handleStopActive()}
+                        >
+                          <Square size={11} />
+                          {stopping ? "停止中…" : "急停"}
+                        </button>
+                      </div>
+                    </div>
+
+                    {!liveStreamCollapsed && (
+                      <pre className="live-stream-pre mono-text">
+                        {liveLines.length > 0
+                          ? liveLines.join("\n")
+                          : `正在等待 ${busyStage === "plan" ? "策划师" : busyStage === "build" ? "执行人" : "检查者"} 返回首行输出…`}
+                      </pre>
+                    )}
+                  </article>
+                )}
+
+                <div ref={chatEndRef} />
+              </div>
+            </div>
+
+            {/* ---------------- 底部常驻对话框（对应手绘原型底部「对话框」） ---------------- */}
+            <footer className="chat-composer-dock">
+              <div className="chat-composer-inner">
+                {/* 已附带参考文件芯片 */}
+                {selectedContextFiles.length > 0 && (
+                  <div className="chip-list" style={{ marginBottom: 6 }}>
+                    {selectedContextFiles.map((f) => (
+                      <span key={f} className="badge mono-text row-gap">
+                        {f}
+                        <button
+                          type="button"
+                          className="icon-tiny"
+                          onClick={() =>
+                            setSelectedContextFiles((prev) => prev.filter((x) => x !== f))
+                          }
+                          aria-label={`移除 ${f}`}
+                        >
+                          <X size={10} />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                {showFilePicker && (
+                  <div className="file-picker-popover">
+                    <div className="row-between" style={{ marginBottom: 6 }}>
+                      <input
+                        className="field-input"
+                        style={{ padding: "4px 8px", fontSize: 12 }}
+                        placeholder="搜索要附带的项目文件…"
+                        value={fileQuery}
+                        onChange={(e) => setFileQuery(e.target.value)}
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        onClick={() => setShowFilePicker(false)}
+                      >
+                        收起
+                      </button>
+                    </div>
+                    <div className="chip-list" style={{ maxHeight: 120, overflowY: "auto" }}>
+                      {filteredDocFiles.map((f) => {
+                        const selected = selectedContextFiles.includes(f.relPath);
+                        return (
+                          <button
+                            key={f.relPath}
+                            type="button"
+                            className={`btn btn-sm ${selected ? "btn-primary" : ""}`}
+                            onClick={() =>
+                              setSelectedContextFiles((prev) =>
+                                selected
+                                  ? prev.filter((x) => x !== f.relPath)
+                                  : [...prev, f.relPath]
+                              )
+                            }
+                          >
+                            {selected && <Check size={11} />}
+                            <span className="mono-text">{f.relPath}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                <div className="composer-box">
+                  <textarea
+                    className="composer-textarea"
+                    rows={2}
+                    placeholder={composerPlaceholder}
+                    value={composerInput}
+                    disabled={isBusy}
+                    onChange={(e) => setComposerInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                        e.preventDefault();
+                        void dispatchStageTurn(activeStage, composerInput);
+                      }
+                    }}
+                  />
+                  <div className="composer-toolbar">
+                    <div className="row-gap" style={{ flexWrap: "wrap" }}>
+                      <button
+                        type="button"
+                        className={`btn btn-ghost btn-sm ${showFilePicker ? "active-soft" : ""}`}
+                        onClick={() => setShowFilePicker((v) => !v)}
+                        title="附加参考文件"
+                      >
+                        <Paperclip size={13} />
+                        参考文件
+                        {selectedContextFiles.length > 0 && ` (${selectedContextFiles.length})`}
+                      </button>
+
+                      {activeStage === "build" && (
+                        <div className="row-gap">
+                          <select
+                            className="field-input"
+                            style={{ width: "auto", padding: "3px 6px", fontSize: 11.5, height: 28 }}
+                            value={swarmLanesCount}
+                            onChange={(e) => setSwarmLanesCount(Number(e.target.value))}
+                            aria-label="Swarm 并发通道数"
+                          >
+                            <option value={2}>Swarm ×2</option>
+                            <option value={3}>Swarm ×3</option>
+                            <option value={4}>Swarm ×4</option>
+                          </select>
+                          <button
+                            type="button"
+                            className="btn btn-accent btn-sm"
+                            disabled={isBusy}
+                            onClick={() => void handleRunSwarm()}
+                          >
+                            <Flame size={12} />
+                            Swarm It!
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="row-gap">
+                      {isBusy ? (
+                        <button
+                          type="button"
+                          className="btn btn-danger btn-sm"
+                          disabled={stopping}
+                          onClick={() => void handleStopActive()}
+                        >
+                          <Square size={12} />
+                          停止 ({elapsedSec}s)
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          onClick={() => void dispatchStageTurn(activeStage, composerInput)}
+                        >
+                          <Send size={12} />
+                          发给
+                          {activeStage === "plan"
+                            ? "计划师"
+                            : activeStage === "build"
+                              ? "执行人"
+                              : "检查者"}
                         </button>
                       )}
                     </div>
                   </div>
+                </div>
+              </div>
+            </footer>
+          </>
+        )}
+      </main>
 
-                  <div className="paper-card-body">
-                    {workflowMode === "rigorous" && stageStep === 3 ? (
-                      <ReviewComposer
-                        builderName={roles.builder.providerId}
-                        reviewItems={reviewItems}
-                        keepItems={keepItems}
-                        busy={isBusy}
-                        onChangeReviewItems={setReviewItems}
-                        onChangeKeepItems={setKeepItems}
-                        onRunCleanRevision={handleRunCleanRevision}
-                        onAcceptNoChanges={handleAcceptDelivery}
-                      />
-                    ) : workflowMode === "rigorous" && stageStep === 4 ? (
-                      <CrossReviewPanel
-                        reviewerName={roles.reviewer.providerId}
-                        reviewResult={crossReview}
-                        busy={isBusy}
-                        onRunCrossReview={handleRunCrossReview}
-                        onPromoteToRevision={handlePromoteFinding}
-                      />
-                    ) : (
-                      <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                        <textarea
-                          className="field-textarea"
-                          placeholder={
-                            workflowMode === "quick"
-                              ? "直接说你想改什么，可以单兵执行，也可以点 Swarm It 多代理并发冲锋…"
-                              : stageStep === 1
-                                ? "用大白话描述目标，策划师会结合本机环境与你的长期记忆，直接反馈「预期效果」和「实用建议」…"
-                                : "补充本轮执行要求（若已通过策划，将自动按后台任务书施工）…"
-                          }
-                          value={goalInput}
-                          onChange={(e) => setGoalInput(e.target.value)}
-                        />
-
-                        {/* 默认折叠的参考文件选择器（中文说明 + 搜索，告别满屏英文芯片） */}
-                        {workspace.docFiles.length > 0 && (
-                          <div>
-                            <button
-                              type="button"
-                              className="btn btn-ghost btn-sm"
-                              style={{ paddingLeft: 2, color: "var(--ink-secondary)" }}
-                              onClick={() => setShowFilePicker((v) => !v)}
-                            >
-                              <SlidersHorizontal size={12} />
-                              <span>
-                                高级：手动指定参考文件（可选
-                                {selectedContextFiles.length > 0
-                                  ? ` · 已选 ${selectedContextFiles.length} 个`
-                                  : "，默认自动识别"}
-                                ）
-                              </span>
-                              {showFilePicker ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-                            </button>
-
-                            {showFilePicker && (
-                              <div
-                                className="asset-item"
-                                style={{ marginTop: 8, background: "var(--bg-subtle)", gap: 8 }}
-                              >
-                                <input
-                                  className="field-input"
-                                  style={{ padding: "6px 10px", fontSize: 12.5 }}
-                                  placeholder="按中文标题或文件名筛选…"
-                                  value={fileQuery}
-                                  onChange={(e) => setFileQuery(e.target.value)}
-                                />
-                                <div className="file-picker-list">
-                                  {filteredDocFiles.slice(0, 14).map((f) => {
-                                    const selected = selectedContextFiles.includes(f.relPath);
-                                    return (
-                                      <button
-                                        key={f.relPath}
-                                        type="button"
-                                        className={`file-picker-row ${selected ? "selected" : ""}`}
-                                        onClick={() => toggleContextFile(f.relPath)}
-                                      >
-                                        <span className="row-gap" style={{ minWidth: 0 }}>
-                                          <span className={`file-check ${selected ? "checked" : ""}`}>
-                                            {selected && <Check size={10} />}
-                                          </span>
-                                          <span style={{ fontWeight: 500, fontSize: 12.5 }} className="truncate">
-                                            {f.displayTitle}
-                                          </span>
-                                        </span>
-                                        <span className="mono-text muted-text truncate" style={{ fontSize: 11, maxWidth: "44%" }}>
-                                          {f.relPath}
-                                        </span>
-                                      </button>
-                                    );
-                                  })}
-                                  {filteredDocFiles.length === 0 && (
-                                    <div className="muted-text" style={{ padding: 8, fontSize: 12 }}>
-                                      没有匹配的文件
-                                    </div>
-                                  )}
-                                </div>
-                              </div>
-                            )}
-                          </div>
-                        )}
-
-                        {/* 主操作栏：策划 / 单兵执行 / 暴力感 Swarm It 并发蜂群 */}
-                        <div className="row-between" style={{ paddingTop: 4 }}>
-                          <span className="muted-text" style={{ fontSize: 12 }}>
-                            改动仅限当前项目目录 · 不限时运行，可随时急停
-                          </span>
-                          <div className="row-gap">
-                            {workflowMode === "rigorous" && stageStep === 1 && (
-                              <button
-                                type="button"
-                                className="btn btn-primary"
-                                disabled={isBusy}
-                                onClick={handleRunPlanner}
-                              >
-                                <Compass size={14} />
-                                先听策划师讲效果与建议
-                              </button>
-                            )}
-
-                            <button
-                              type="button"
-                              className="btn"
-                              disabled={isBusy}
-                              onClick={() => handleRunBuilder(undefined, false)}
-                            >
-                              <Play size={13} />
-                              单兵执行 ({roles.builder.providerId})
-                            </button>
-
-                            {/* Swarm It 暴力并发按钮组 */}
-                            <div className="swarm-trigger-group">
-                              <select
-                                className="swarm-count-select"
-                                value={swarmLanesCount}
-                                onChange={(e) => setSwarmLanesCount(Number(e.target.value))}
-                                disabled={isBusy}
-                                aria-label="选择蜂群并发子代理数量"
-                                title="选择同时出动的子代理数量"
-                              >
-                                <option value={2}>×2</option>
-                                <option value={3}>×3</option>
-                                <option value={4}>×4</option>
-                              </select>
-                              <button
-                                type="button"
-                                className={`swarm-it-btn ${swarmBurstAnim ? "burst" : ""}`}
-                                disabled={isBusy}
-                                onClick={handleSwarmIt}
-                                title="发动多子代理蜂群并发施工（自动分散调用本机已就绪 CLI）"
-                              >
-                                <Flame size={14} />
-                                <span>Swarm It!</span>
-                              </button>
-                            </div>
-                          </div>
-                        </div>
-
-                        {/* 策划提案卡：只呈现预期效果与建议，直接点单兵开工或 Swarm It */}
-                        {workflowMode === "rigorous" && stageStep === 1 && planProposal && (
-                          <div className="proposal-card">
-                            <div className="row-between" style={{ marginBottom: 10 }}>
-                              <span className="row-gap" style={{ fontWeight: 600, fontSize: 14 }}>
-                                <Sparkles size={15} style={{ color: "var(--accent)" }} />
-                                策划提案 · 做完后的预期效果与建议
-                              </span>
-                              <div className="row-gap">
-                                <button
-                                  type="button"
-                                  className="btn btn-primary btn-sm"
-                                  disabled={isBusy}
-                                  onClick={() => handleRunBuilder(undefined, false)}
-                                >
-                                  <Play size={12} />
-                                  满意，单兵开工
-                                </button>
-                                <button
-                                  type="button"
-                                  className="swarm-it-btn swarm-it-btn-sm"
-                                  disabled={isBusy}
-                                  onClick={handleSwarmIt}
-                                >
-                                  <Flame size={12} />
-                                  Swarm It ×{swarmLanesCount}
-                                </button>
-                              </div>
-                            </div>
-
-                            {planProposal.expectedOutcomes.length > 0 && (
-                              <div style={{ marginBottom: 12 }}>
-                                <div
-                                  style={{
-                                    fontSize: 12.5,
-                                    fontWeight: 600,
-                                    color: "var(--ok-fg)",
-                                    marginBottom: 6,
-                                  }}
-                                >
-                                  做完后你会看到的效果
-                                </div>
-                                <ul style={{ margin: 0, paddingLeft: 18, fontSize: 13.5, lineHeight: 1.7 }}>
-                                  {planProposal.expectedOutcomes.map((item, idx) => (
-                                    <li key={`o-${idx}`}>{item}</li>
-                                  ))}
-                                </ul>
-                              </div>
-                            )}
-
-                            {planProposal.suggestions.length > 0 && (
-                              <div style={{ marginBottom: 10 }}>
-                                <div
-                                  style={{
-                                    fontSize: 12.5,
-                                    fontWeight: 600,
-                                    color: "var(--warn-fg)",
-                                    marginBottom: 6,
-                                  }}
-                                >
-                                  策划师的几点建议
-                                </div>
-                                <ul style={{ margin: 0, paddingLeft: 18, fontSize: 13.5, lineHeight: 1.7 }}>
-                                  {planProposal.suggestions.map((item, idx) => (
-                                    <li key={`s-${idx}`}>{item}</li>
-                                  ))}
-                                </ul>
-                              </div>
-                            )}
-
-                            {planProposal.scopeSummary && (
-                              <div
-                                className="muted-text"
-                                style={{
-                                  fontSize: 12.5,
-                                  paddingTop: 6,
-                                  borderTop: "1px solid var(--border)",
-                                }}
-                              >
-                                <strong>涉及范围：</strong>
-                                {planProposal.scopeSummary}
-                              </div>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                </section>
-              )}
-            </div>
-          )}
-        </main>
-
-        <AssetDrawer
-          open={drawerOpen}
-          projectLoaded={!!workspace}
-          isGitRepo={workspace?.isGitRepo ?? false}
-          history={workspace?.history ?? []}
-          activeHistoryId={activeHistoryId}
-          decisions={workspace?.decisions ?? []}
-          snapshots={workspace?.snapshots ?? []}
-          plannerMemory={plannerMemory}
-          onClose={() => setDrawerOpen(false)}
-          onInspectHistory={handleInspectHistory}
-          onContinueOptimizeFromHistory={handleContinueOptimizeFromHistory}
-          onToggleHistoryPin={async (recordId) => {
+      {/* ---------------- 弹窗层 ---------------- */}
+      {memoryModalOpen && (
+        <MemoryHubModal
+          projectDir={workspace?.projectDir ?? null}
+          memoryHub={memoryHub}
+          providerStatuses={bootstrap?.providerStatuses ?? []}
+          onClose={() => setMemoryModalOpen(false)}
+          onSyncAll={async () => {
+            const next = await api.syncCrossMemory(workspace?.projectDir);
+            setMemoryHub(next);
+            showToast(`跨端记忆同步完成：共索引 ${next.totalMessages} 条纯净对话`);
+          }}
+          onSearch={(q, src) => api.searchCrossMemory(q, src)}
+          onSaveUserProfile={async (content) => {
+            await api.saveUserProfileMd(content);
+            await refreshHubs(workspace?.projectDir);
+            showToast("已保存个人画像 USER_PROFILE.md（所有 Agent 共享生效）");
+          }}
+          onSaveProjectMemory={async (content) => {
             if (!workspace) return;
-            const next = await api.toggleHistoryPin(workspace.projectDir, recordId);
-            setWorkspace((prev) => (prev ? { ...prev, history: next } : prev));
+            await api.saveProjectMemoryMd(workspace.projectDir, content);
+            await refreshHubs(workspace.projectDir);
+            showToast("已保存项目记忆 PROJECT_MEMORY.md");
           }}
-          onDeleteHistoryRecord={async (recordId) => {
-            if (!workspace) return;
-            const next = await api.deleteHistoryRecord(workspace.projectDir, recordId);
-            setWorkspace((prev) => (prev ? { ...prev, history: next } : prev));
-            if (activeHistoryId === recordId) {
-              setActiveHistoryId(null);
-            }
-            showToast("已删除该条历史记录");
-          }}
-          onAddDecision={async (title, decision, rationale) => {
-            if (!workspace) return;
-            await api.recordWorkspaceDecision(workspace.projectDir, title, decision, rationale);
-            await loadWorkspaceDetails(workspace.projectDir);
-            await refreshPlannerMem(false);
-            showToast(`已记录约定「${title}」并同步记忆库`);
-          }}
-          onCreateSnapshot={async (label) => {
-            if (!workspace) return;
-            try {
-              const snap = await api.createManualSnapshot(workspace.projectDir, label);
-              await loadWorkspaceDetails(workspace.projectDir);
-              showToast(`已留存手动快照：${snap.label}`);
-            } catch (e) {
-              showToast(String(e));
-            }
-          }}
-          onRestoreSnapshot={handleRestoreSnapshot}
-          onEnableVersionProtection={handleEnableVersionProtection}
-          onSearchMemory={(q) => api.recallMemory(q)}
-          onAddPlannerNote={async (category, title, content) => {
-            await api.addPlannerNote(category, title, content);
-            await refreshPlannerMem(false);
-            showToast(`策划师已记住「${title}」`);
-          }}
-          onDeletePlannerNote={async (noteId) => {
-            await api.deletePlannerNote(noteId);
-            await refreshPlannerMem(false);
-            showToast("已移除该条策划记忆");
-          }}
-          onRefreshMachineProfile={async () => {
-            await refreshPlannerMem(true);
-            showToast("已重新探测本机环境画像");
+          onCompact={async (useLlm, providerId) => {
+            const res = await api.compactCrossMemory({
+              projectDir: workspace?.projectDir,
+              providerId,
+              useLlm,
+            });
+            await refreshHubs(workspace?.projectDir);
+            showToast(res.summary);
           }}
         />
-      </div>
+      )}
 
-      {roleModalOpen && (
+      {skillsModalOpen && (
+        <SkillsHubModal
+          projectDir={workspace?.projectDir ?? null}
+          skillsHub={skillsHub}
+          initialDraft={skillDraft}
+          onClose={() => {
+            setSkillsModalOpen(false);
+            setSkillDraft(null);
+          }}
+          onRefresh={() => refreshHubs(workspace?.projectDir)}
+          onSyncSkill={async (path, slug, target) => {
+            const res = await api.syncSkillToTarget(path, slug, target);
+            await refreshHubs(workspace?.projectDir);
+            showToast(res.message);
+          }}
+          onSaveSkill={async (params) => {
+            const [entry, syncs] = await api.saveSkillItem({
+              ...params,
+              projectDir: workspace?.projectDir,
+            });
+            await refreshHubs(workspace?.projectDir);
+            showToast(
+              `已保存 Skill「${entry.name}」${syncs.length > 0 ? `并同步至 ${syncs.length} 个 Agent` : ""}`
+            );
+          }}
+        />
+      )}
+
+      {roleModalOpen && bootstrap && (
         <RoleModal
           roles={roles}
-          providerStatuses={providerStatuses}
+          providerStatuses={bootstrap.providerStatuses}
+          theme={theme}
+          experienceMode={experienceMode}
+          autoRetryTransient={autoRetryTransient}
+          opencodeIsolatePlugins={opencodeIsolatePlugins}
           autoSnapshotBeforeRun={autoSnapshotBeforeRun}
-          showCostTip={showCostTip}
           onClose={() => setRoleModalOpen(false)}
-          onSavePreferences={async (nextRoles, nextAutoSnap) => {
-            await persistPrefs(nextRoles, workflowMode, theme, nextAutoSnap);
-            showToast("已保存角色、模型与推理强度配置");
+          onSavePreferences={async (params) => {
+            await persistPreferences(params);
+            showToast("角色、模型与工作台设置已保存");
           }}
-          onDismissCostTip={handleDismissCostTip}
           onFetchModels={(id, force) => api.fetchProviderModels(id, force)}
-          onAddCustomProvider={async (provider: ProviderConfig) => {
-            const updated = await api.upsertProvider(provider);
-            setBootstrap(updated);
-            showToast(`已添加自定义 CLI：${provider.displayName}`);
+          onAddCustomProvider={async (prov: ProviderConfig) => {
+            setBootstrap(await api.upsertProvider(prov));
+            showToast(`已添加自定义 CLI：${prov.displayName}`);
           }}
-          onDeleteCustomProvider={async (id: string) => {
-            const updated = await api.deleteCustomProvider(id);
-            setBootstrap(updated);
-            showToast(`已移除适配器：${id}`);
+          onDeleteCustomProvider={async (id) => {
+            setBootstrap(await api.deleteCustomProvider(id));
+            showToast("已移除自定义 CLI");
           }}
-          onResetCircuitBreaker={async (id: string) => {
-            const updated = await api.resetCircuitBreaker(id);
-            setBootstrap(updated);
-            showToast(`已重置 ${id} 熔断状态`);
+          onResetCircuitBreaker={async (id) => {
+            setBootstrap(await api.resetCircuitBreaker(id));
+            showToast(`已解除 ${id} 熔断保护`);
           }}
         />
       )}
@@ -1285,33 +1896,30 @@ export const App: React.FC = () => {
           diffInfo={diffInfo}
           diffLoading={diffLoading}
           enablingGit={enablingGit}
-          docFiles={workspace.docFiles.filter((f) => !f.relPath.startsWith(".agent/"))}
+          docFiles={workspace.docFiles}
           selectedDocPath={selectedDocPath}
           selectedDocContent={selectedDocContent}
           docLoading={docLoading}
           docError={docError}
-          onChangeMode={async (m) => {
-            setPreviewModal(m);
-            if (m === "diff") {
-              setDiffLoading(true);
-              try {
-                setDiffInfo(await api.getWorkspaceDiff(workspace.projectDir, "HEAD"));
-              } finally {
-                setDiffLoading(false);
-              }
-            } else if (!selectedDocContent && selectedDocPath) {
-              await openFilePreview(selectedDocPath);
-            }
-          }}
-          onSelectDoc={(rel) => void openFilePreview(rel)}
-          onEnableVersionProtection={handleEnableVersionProtection}
           onClose={() => setPreviewModal(null)}
+          onChangeMode={(m) => setPreviewModal(m)}
+          onEnableVersionProtection={() => void handleEnableGit()}
+          onSelectDoc={(rel) => void openFilePreview(rel)}
         />
       )}
 
       {toast && (
-        <div className="toast" role="status">
-          {toast}
+        <div className="toast-pill" role="status">
+          <Sparkles size={13} style={{ color: "var(--accent)", flexShrink: 0 }} />
+          <span>{toast}</span>
+          <button
+            type="button"
+            className="icon-tiny"
+            onClick={() => setToast(null)}
+            aria-label="关闭提示"
+          >
+            <X size={12} />
+          </button>
         </div>
       )}
     </div>

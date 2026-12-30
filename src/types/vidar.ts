@@ -1,8 +1,10 @@
 export type CliMode = "stdin" | "arg" | "stdin_with_arg" | "stdin_or_arg";
 export type EffortStyle = "flag" | "model_hash" | "none";
 export type WorkflowMode = "quick" | "rigorous";
-export type ThemeMode = "light" | "dark";
+export type ExperienceMode = "developer" | "guided";
+export type ThemeMode = "system" | "light" | "dark";
 export type WorkerRole = "plan" | "implement" | "review";
+export type ChatStage = "plan" | "build" | "review";
 
 export interface ProviderConfig {
   id: string;
@@ -66,6 +68,9 @@ export interface AppSettings {
   roles: RoleAssignment;
   workflowMode: WorkflowMode;
   theme: ThemeMode;
+  experienceMode: ExperienceMode;
+  autoRetryTransient: boolean;
+  opencodeIsolatePlugins: boolean;
   providers: ProviderConfig[];
   circuitBreakerKeywords: string[];
   dismissedTips: string[];
@@ -187,6 +192,8 @@ export interface WorkerRunResult {
   estimatedTokens: number;
   error: string | null;
   circuitBreakerTripped: boolean;
+  transientDisconnect: boolean;
+  mountedSkills: string[];
   outputPreview: string;
   planProposal: PlanProposal | null;
 }
@@ -300,4 +307,127 @@ export interface SwarmRunResult {
   highlights: string[];
   changedFiles: string[];
   lanes: SwarmLaneResult[];
+}
+
+// ---------------- v0.2.0 透明对话会话 ----------------
+
+export interface ChatMessage {
+  id: string;
+  role: "user" | "planner" | "builder" | "reviewer" | "system";
+  stage: ChatStage;
+  content: string;
+  provider: string;
+  modelUsed: string;
+  durationSec: number;
+  ok: boolean;
+  transientDisconnect: boolean;
+  changedFiles: string[];
+  mountedSkills: string[];
+  planProposal: PlanProposal | null;
+  howToUse: string;
+  runLogPath: string;
+  timestamp: string;
+}
+
+export interface ChatSession {
+  id: string;
+  title: string;
+  projectDir: string;
+  createdAt: string;
+  updatedAt: string;
+  activeStage: ChatStage;
+  pinned: boolean;
+  messages: ChatMessage[];
+}
+
+// ---------------- v0.2.0 跨 Agent 记忆中心与压缩 ----------------
+
+export interface IngestSourceStats {
+  source: string;
+  label: string;
+  sessionsCount: number;
+  messagesCount: number;
+  lastSyncedAt: string;
+  detectedRoots: string[];
+}
+
+export interface CrossAgentMemoryHit {
+  id: number;
+  source: string;
+  projectName: string;
+  sessionId: string;
+  role: string;
+  content: string;
+  timestamp: string;
+  score: number;
+}
+
+export interface DeterministicDigest {
+  bucket: string;
+  totalMessages: number;
+  sources: string[];
+  highlights: string[];
+}
+
+export interface MemoryHubState {
+  stats: IngestSourceStats[];
+  totalMessages: number;
+  userProfileMd: string;
+  projectMemoryMd: string;
+  digests: DeterministicDigest[];
+  lastSyncedAt: string;
+  lastCompactedAt: string | null;
+}
+
+export interface CompactionResult {
+  ok: boolean;
+  provider: string;
+  usedLlm: boolean;
+  sourceMessagesCount: number;
+  userProfileMd: string;
+  projectMemoryMd: string;
+  summary: string;
+}
+
+// ---------------- v0.2.0 统一 Skills 中心 ----------------
+
+export interface SkillTargetInfo {
+  agentId: string;
+  label: string;
+  skillsDir: string;
+  available: boolean;
+}
+
+export interface SkillEntry {
+  id: string;
+  slug: string;
+  name: string;
+  description: string;
+  sourceAgent: string;
+  scope: "global" | "project" | string;
+  path: string;
+  content: string;
+  syncedTargets: string[];
+}
+
+export interface SkillSyncResult {
+  skillSlug: string;
+  targetAgent: string;
+  method: "symlink" | "copy" | "native" | string;
+  targetPath: string;
+  ok: boolean;
+  message: string;
+}
+
+export interface SkillsHubState {
+  skills: SkillEntry[];
+  agentTargets: SkillTargetInfo[];
+}
+
+export interface SkillDraftResult {
+  slug: string;
+  name: string;
+  description: string;
+  content: string;
+  usedLlm: boolean;
 }

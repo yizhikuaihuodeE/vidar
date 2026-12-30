@@ -8,25 +8,38 @@ import {
   CheckCircle2,
   AlertCircle,
   RefreshCw,
-  Lightbulb,
+  ShieldCheck,
+  Eye,
+  EyeOff,
 } from "lucide-react";
 import type {
   CliMode,
+  ExperienceMode,
   ProviderConfig,
   ProviderModelOption,
   ProviderStatus,
   RoleAssignment,
   RoleSlotConfig,
+  ThemeMode,
 } from "../types/vidar";
 
 interface RoleModalProps {
   roles: RoleAssignment;
   providerStatuses: ProviderStatus[];
+  theme: ThemeMode;
+  experienceMode: ExperienceMode;
+  autoRetryTransient: boolean;
+  opencodeIsolatePlugins: boolean;
   autoSnapshotBeforeRun: boolean;
-  showCostTip: boolean;
   onClose: () => void;
-  onSavePreferences: (roles: RoleAssignment, autoSnapshotBeforeRun: boolean) => Promise<void>;
-  onDismissCostTip: () => Promise<void>;
+  onSavePreferences: (params: {
+    roles: RoleAssignment;
+    theme: ThemeMode;
+    experienceMode: ExperienceMode;
+    autoRetryTransient: boolean;
+    opencodeIsolatePlugins: boolean;
+    autoSnapshotBeforeRun: boolean;
+  }) => Promise<void>;
   onFetchModels: (providerId: string, forceRefresh?: boolean) => Promise<ProviderModelOption[]>;
   onAddCustomProvider: (provider: ProviderConfig) => Promise<void>;
   onDeleteCustomProvider: (id: string) => Promise<void>;
@@ -38,7 +51,6 @@ const EFFORT_LABELS: Record<string, string> = {
   medium: "中（均衡推荐）",
   high: "高（深度推理）",
   xhigh: "超高（复杂攻坚）",
-  max: "极限（Max）",
 };
 
 const CUSTOM_MODEL_SENTINEL = "__vidar_custom_model__";
@@ -46,18 +58,25 @@ const CUSTOM_MODEL_SENTINEL = "__vidar_custom_model__";
 export const RoleModal: React.FC<RoleModalProps> = ({
   roles,
   providerStatuses,
+  theme,
+  experienceMode,
+  autoRetryTransient,
+  opencodeIsolatePlugins,
   autoSnapshotBeforeRun,
-  showCostTip,
   onClose,
   onSavePreferences,
-  onDismissCostTip,
   onFetchModels,
   onAddCustomProvider,
   onDeleteCustomProvider,
   onResetCircuitBreaker,
 }) => {
   const [draft, setDraft] = useState<RoleAssignment>(roles);
+  const [themeDraft, setThemeDraft] = useState<ThemeMode>(theme);
+  const [expDraft, setExpDraft] = useState<ExperienceMode>(experienceMode);
+  const [retryDraft, setRetryDraft] = useState<boolean>(autoRetryTransient);
+  const [isolateOcDraft, setIsolateOcDraft] = useState<boolean>(opencodeIsolatePlugins);
   const [autoSnap, setAutoSnap] = useState(autoSnapshotBeforeRun);
+  const [showUnavailable, setShowUnavailable] = useState(false);
   const [saving, setSaving] = useState(false);
 
   const [modelsCache, setModelsCache] = useState<Record<string, ProviderModelOption[]>>({});
@@ -78,13 +97,12 @@ export const RoleModal: React.FC<RoleModalProps> = ({
       const list = await onFetchModels(providerId, forceRefresh);
       setModelsCache((prev) => ({ ...prev, [providerId]: list }));
     } catch {
-      // 探测超时或失败时保留手动输入能力，绝不卡死弹窗
+      // 探测失败保留手动输入能力，绝不阻塞弹窗
     } finally {
       setLoadingMap((prev) => ({ ...prev, [providerId]: false }));
     }
   };
 
-  // 打开弹窗后在后台异步并发拉取（已使用异步 tokio + 缓存，绝不阻塞 UI 线程）
   useEffect(() => {
     const uniqueIds = Array.from(
       new Set([roles.planner.providerId, roles.builder.providerId, roles.reviewer.providerId])
@@ -108,7 +126,14 @@ export const RoleModal: React.FC<RoleModalProps> = ({
   const handleSave = async () => {
     setSaving(true);
     try {
-      await onSavePreferences(draft, autoSnap);
+      await onSavePreferences({
+        roles: draft,
+        theme: themeDraft,
+        experienceMode: expDraft,
+        autoRetryTransient: retryDraft,
+        opencodeIsolatePlugins: isolateOcDraft,
+        autoSnapshotBeforeRun: autoSnap,
+      });
       onClose();
     } finally {
       setSaving(false);
@@ -161,21 +186,34 @@ export const RoleModal: React.FC<RoleModalProps> = ({
     }
   };
 
+  const visibleStatuses = showUnavailable
+    ? providerStatuses
+    : providerStatuses.filter(
+        (p) =>
+          p.available ||
+          !p.builtin ||
+          p.id === draft.planner.providerId ||
+          p.id === draft.builder.providerId ||
+          p.id === draft.reviewer.providerId
+      );
+
+  const hiddenCount = providerStatuses.length - visibleStatuses.length;
+
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div
         className="modal-dialog"
-        style={{ maxWidth: 780 }}
+        style={{ maxWidth: 820 }}
         onClick={(e) => e.stopPropagation()}
         role="dialog"
         aria-modal="true"
-        aria-label="角色分工、模型与推理强度设置"
+        aria-label="角色分工、模型与工作台设置"
       >
         <div className="paper-card-header">
           <div>
-            <h2 className="paper-card-title">角色分工、模型与推理强度 · BYO-CLI</h2>
-            <div className="muted-text">
-              为策划师、执行人与检查者自由指定本机 CLI、具体模型与推理档位；默认不限执行时长。
+            <h2 className="paper-card-title">角色分工、模型与工作台偏好</h2>
+            <div className="muted-text" style={{ fontSize: 12 }}>
+              纯本地拉起你本机的官方 CLI，不接触任何 API Key 或 OAuth 凭证，不修改项目根目录 .gitignore。
             </div>
           </div>
           <button
@@ -189,29 +227,19 @@ export const RoleModal: React.FC<RoleModalProps> = ({
         </div>
 
         <div className="paper-card-body" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-          {showCostTip && (
-            <div className="tip-banner">
-              <div className="row-between" style={{ alignItems: "flex-start" }}>
-                <div className="row-gap" style={{ alignItems: "flex-start", flex: 1 }}>
-                  <Lightbulb size={15} style={{ color: "var(--warn-fg)", marginTop: 2, flexShrink: 0 }} />
-                  <div style={{ fontSize: 12.5, lineHeight: 1.55 }}>
-                    <strong>按成本搭配角色更划算：</strong>
-                    策划师与检查者调用频次低但决定方向，建议选<strong>旗舰模型 + 高/超高推理强度</strong>；
-                    执行人负责高频改代码与写文档，优先选<strong>高性价比快模型 + 中/低推理强度</strong>。
-                  </div>
-                </div>
-                <button type="button" className="btn btn-ghost btn-sm" onClick={onDismissCostTip}>
-                  不再提示
-                </button>
-              </div>
+          {/* 本地合规安全声明条 */}
+          <div className="asset-item" style={{ background: "var(--ok-bg)", borderColor: "var(--ok-border)" }}>
+            <div className="row-gap" style={{ color: "var(--ok-fg)", fontSize: 12.5, fontWeight: 600 }}>
+              <ShieldCheck size={15} />
+              本地 BYO-CLI 零凭证安全承诺：不索取 API Key · 不搭中转代理 · 只读采集会话 · 命中风控立即熔断
             </div>
-          )}
+          </div>
 
-          {/* 三角色配置卡片（使用原生稳定 select，彻底规避 WebView2 datalist 卡死） */}
+          {/* 1. 三角色配置卡片 */}
           <div
             style={{
               display: "grid",
-              gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
+              gridTemplateColumns: "repeat(auto-fit, minmax(225px, 1fr))",
               gap: 12,
             }}
           >
@@ -219,18 +247,18 @@ export const RoleModal: React.FC<RoleModalProps> = ({
               [
                 {
                   key: "planner" as const,
-                  label: "策划师（Planner）",
-                  desc: "拥有独立记忆与本机画像，反馈预期效果与建议",
+                  label: "计划（策划师 · Planner）",
+                  desc: "架构设计、任务拆解与方案多轮讨论",
                 },
                 {
                   key: "builder" as const,
-                  label: "执行人（Builder）",
-                  desc: "在项目目录内落地代码或文档修改",
+                  label: "执行（执行人 · Builder）",
+                  desc: "在项目目录内透明落地代码或文档修改",
                 },
                 {
                   key: "reviewer" as const,
-                  label: "检查者（Reviewer）",
-                  desc: "只读审阅改动，输出分级审查卡",
+                  label: "检查（检查者 · Reviewer）",
+                  desc: "只读审阅改动 Diff，输出分级审查意见",
                 },
               ] as const
             ).map((roleMeta) => {
@@ -256,7 +284,6 @@ export const RoleModal: React.FC<RoleModalProps> = ({
                     </div>
                   </div>
 
-                  {/* 1. 选择 CLI */}
                   <div>
                     <label
                       htmlFor={`role-${roleMeta.key}`}
@@ -280,7 +307,7 @@ export const RoleModal: React.FC<RoleModalProps> = ({
                         }
                       }}
                     >
-                      {providerStatuses.map((p) => (
+                      {visibleStatuses.map((p) => (
                         <option key={p.id} value={p.id}>
                           {p.displayName} {p.available ? "（已就绪）" : "（未安装）"}
                         </option>
@@ -288,7 +315,6 @@ export const RoleModal: React.FC<RoleModalProps> = ({
                     </select>
                   </div>
 
-                  {/* 2. 稳健原生下拉模型选择器 + 可选手动输入 */}
                   {pStatus?.supportsModel && (
                     <div>
                       <div className="row-between" style={{ marginBottom: 3 }}>
@@ -306,7 +332,6 @@ export const RoleModal: React.FC<RoleModalProps> = ({
                             style={{ height: 20, padding: "0 4px", fontSize: 11 }}
                             disabled={isLoading}
                             onClick={() => void loadModelsFor(slot.providerId, true)}
-                            title="异步重新探测本机可用模型"
                           >
                             <RefreshCw size={10} />
                             {isLoading ? "探测中…" : "刷新模型"}
@@ -344,7 +369,7 @@ export const RoleModal: React.FC<RoleModalProps> = ({
                         <input
                           className="field-input mono-text"
                           style={{ padding: "6px 8px", fontSize: 11.5, marginTop: 6 }}
-                          placeholder="输入模型名（如 opencode-go/deepseek-v4.1-flash）"
+                          placeholder="输入模型 ID（如 gemini-4-neon-high）"
                           value={slot.model}
                           onChange={(e) => updateSlot(roleMeta.key, { model: e.target.value })}
                         />
@@ -352,8 +377,8 @@ export const RoleModal: React.FC<RoleModalProps> = ({
                     </div>
                   )}
 
-                  {/* 3. 推理强度 */}
-                  {efforts.length > 0 && (
+                  {/* 仅对支持独立推理强度参数的 CLI 显示，agy 等模型名内置强度的 CLI 自动隐藏 */}
+                  {efforts.length > 0 ? (
                     <div>
                       <label
                         htmlFor={`effort-${roleMeta.key}`}
@@ -365,7 +390,7 @@ export const RoleModal: React.FC<RoleModalProps> = ({
                       <select
                         id={`effort-${roleMeta.key}`}
                         className="field-input"
-                        style={{ padding: "6px 8px", fontSize: 12.5 }}
+                        style={{ padding: "6px 8px", fontSize: 12 }}
                         value={slot.effort}
                         onChange={(e) => updateSlot(roleMeta.key, { effort: e.target.value })}
                       >
@@ -377,59 +402,161 @@ export const RoleModal: React.FC<RoleModalProps> = ({
                         ))}
                       </select>
                     </div>
+                  ) : (
+                    <div className="muted-text" style={{ fontSize: 11 }}>
+                      {slot.providerId === "agy"
+                        ? "说明：agy 模型 ID 已自带思考强度（如 -high/-xhigh），无需重复选档。"
+                        : "该 CLI 暂无需单独配置推理强度。"}
+                    </div>
                   )}
                 </div>
               );
             })}
           </div>
 
-          <label
-            className="asset-item"
+          {/* 2. 体验模式、主题与断流保护设置 */}
+          <div
             style={{
-              flexDirection: "row",
-              alignItems: "center",
-              justifyContent: "space-between",
-              cursor: "pointer",
+              display: "grid",
+              gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))",
+              gap: 10,
             }}
           >
-            <div>
-              <div style={{ fontSize: 13, fontWeight: 600 }}>执行前自动留存快照</div>
-              <div className="muted-text" style={{ fontSize: 12 }}>
-                默认关闭，避免产生冗余快照；建议仅在大改前于右侧「快照」页按需留底。
+            <div className="asset-item" style={{ gap: 6 }}>
+              <div style={{ fontSize: 12.5, fontWeight: 600 }}>界面主题（持久记忆）</div>
+              <div className="segmented" style={{ alignSelf: "flex-start" }}>
+                {(
+                  [
+                    { id: "system", label: "跟随系统" },
+                    { id: "light", label: "暖纸浅色" },
+                    { id: "dark", label: "深邃暗色" },
+                  ] as const
+                ).map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className={themeDraft === item.id ? "active" : ""}
+                    onClick={() => setThemeDraft(item.id)}
+                  >
+                    {item.label}
+                  </button>
+                ))}
               </div>
             </div>
-            <input
-              type="checkbox"
-              checked={autoSnap}
-              onChange={(e) => setAutoSnap(e.target.checked)}
-              style={{ width: 16, height: 16, accentColor: "var(--accent)" }}
-            />
-          </label>
 
-          {/* 本机 CLI 探测列表 */}
+            <div className="asset-item" style={{ gap: 6 }}>
+              <div style={{ fontSize: 12.5, fontWeight: 600 }}>沟通表达风格</div>
+              <div className="segmented" style={{ alignSelf: "flex-start" }}>
+                <button
+                  type="button"
+                  className={expDraft === "developer" ? "active" : ""}
+                  onClick={() => setExpDraft("developer")}
+                >
+                  开发者模式
+                </button>
+                <button
+                  type="button"
+                  className={expDraft === "guided" ? "active" : ""}
+                  onClick={() => setExpDraft("guided")}
+                >
+                  省心白话模式
+                </button>
+              </div>
+              <div className="muted-text" style={{ fontSize: 11 }}>
+                {expDraft === "developer"
+                  ? "直接输出技术方案、可编辑 TASK.md、默认展开实时流。"
+                  : "突出通俗预期效果、策划建议与使用步骤，减少底层术语。"}
+              </div>
+            </div>
+          </div>
+
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            <label className="asset-item row-between" style={{ cursor: "pointer", flexDirection: "row" }}>
+              <div>
+                <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                  OpenCode 纯净沙箱隔离模式（强烈推荐 · 默认开启）
+                </div>
+                <div className="muted-text" style={{ fontSize: 11.5 }}>
+                  使用 --standalone 与独立空插件配置目录启动 OpenCode：100% 屏蔽你桌面端的计划锁/护盾插件与重型 MCP，且点击急停可瞬间彻底终止后台进程。
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={isolateOcDraft}
+                onChange={(e) => setIsolateOcDraft(e.target.checked)}
+                style={{ width: 16, height: 16, accentColor: "var(--accent)", flexShrink: 0 }}
+              />
+            </label>
+
+            <label className="asset-item row-between" style={{ cursor: "pointer", flexDirection: "row" }}>
+              <div>
+                <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                  瞬时网络断流温和重试（如 OpenCode 的 No response.create frame）
+                </div>
+                <div className="muted-text" style={{ fontSize: 11.5 }}>
+                  关闭时仅提示「一键断点续跑」；开启后仅针对网络断流退避重试最多 2 次，遇到 403/429/ToS 风控词绝不重试。
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={retryDraft}
+                onChange={(e) => setRetryDraft(e.target.checked)}
+                style={{ width: 16, height: 16, accentColor: "var(--accent)", flexShrink: 0 }}
+              />
+            </label>
+
+            <label className="asset-item row-between" style={{ cursor: "pointer", flexDirection: "row" }}>
+              <div>
+                <div style={{ fontSize: 12.5, fontWeight: 600 }}>每次执行改动前自动留存快照</div>
+                <div className="muted-text" style={{ fontSize: 11.5 }}>
+                  默认关闭以避免冗余快照，你随时可在顶部工具栏手动留快照。
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={autoSnap}
+                onChange={(e) => setAutoSnap(e.target.checked)}
+                style={{ width: 16, height: 16, accentColor: "var(--accent)", flexShrink: 0 }}
+              />
+            </label>
+          </div>
+
+          {/* 3. 本机已探测 CLI 清单 */}
           <div>
             <div className="row-between" style={{ marginBottom: 8 }}>
-              <span style={{ fontSize: 13, fontWeight: 600 }}>本机官方 CLI 探测与熔断状态</span>
-              <button
-                type="button"
-                className="btn btn-sm"
-                onClick={() => setShowCustomForm((v) => !v)}
-              >
-                <Plus size={13} />
-                添加自定义 CLI
-              </button>
+              <span className="section-label">本机官方 CLI 状态与熔断器</span>
+              <div className="row-gap">
+                {hiddenCount > 0 && (
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => setShowUnavailable((v) => !v)}
+                  >
+                    {showUnavailable ? <EyeOff size={12} /> : <Eye size={12} />}
+                    {showUnavailable ? "隐藏未安装 CLI" : `展开未安装 (${hiddenCount})`}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => setShowCustomForm((v) => !v)}
+                >
+                  <Plus size={13} />
+                  添加自定义 CLI
+                </button>
+              </div>
             </div>
 
             {showCustomForm && (
               <form
                 onSubmit={handleCreateCustom}
                 className="asset-item"
-                style={{ marginBottom: 12, background: "var(--bg-subtle)" }}
+                style={{ marginBottom: 10, gap: 8 }}
               >
                 <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
                   <input
                     className="field-input"
-                    placeholder="英文 ID（如 aider）"
+                    placeholder="唯一 ID（如 aider）"
                     value={customId}
                     onChange={(e) => setCustomId(e.target.value)}
                   />
@@ -442,97 +569,85 @@ export const RoleModal: React.FC<RoleModalProps> = ({
                 </div>
                 <input
                   className="field-input mono-text"
-                  placeholder="启动命令与固定参数（如 aider --yes）"
+                  placeholder="启动命令（如 aider --yes --message-file）"
                   value={customCmd}
                   onChange={(e) => setCustomCmd(e.target.value)}
                 />
-                <div className="row-gap">
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
                   <select
                     className="field-input"
-                    style={{ width: "auto" }}
                     value={customMode}
                     onChange={(e) => setCustomMode(e.target.value as CliMode)}
                   >
-                    <option value="stdin">标准输入（stdin）传入</option>
-                    <option value="arg">命令行参数（arg）传入</option>
-                    <option value="stdin_with_arg">stdin + 触发标志（如 -p）</option>
+                    <option value="stdin">标准输入传入 Prompt (stdin)</option>
+                    <option value="arg">命令行参数传入 Prompt (arg)</option>
+                    <option value="stdin_with_arg">stdin + 引导参数 (stdin_with_arg)</option>
                   </select>
-                  {customMode !== "stdin" && (
-                    <input
-                      className="field-input mono-text"
-                      style={{ width: 150 }}
-                      placeholder="标志（如 -p）"
-                      value={customPromptFlag}
-                      onChange={(e) => setCustomPromptFlag(e.target.value)}
-                    />
-                  )}
+                  <input
+                    className="field-input mono-text"
+                    placeholder="Prompt 标志（可选，如 -p）"
+                    value={customPromptFlag}
+                    onChange={(e) => setCustomPromptFlag(e.target.value)}
+                  />
+                </div>
+                {formErr && <div className="alert-banner">{formErr}</div>}
+                <div className="row-end">
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => setShowCustomForm(false)}
+                  >
+                    取消
+                  </button>
                   <button type="submit" className="btn btn-primary btn-sm">
                     保存适配器
                   </button>
                 </div>
-                {formErr && (
-                  <div style={{ color: "var(--danger-fg)", fontSize: 12 }}>{formErr}</div>
-                )}
               </form>
             )}
 
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              {providerStatuses.map((p) => (
+            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              {visibleStatuses.map((p) => (
                 <div key={p.id} className="asset-item">
                   <div className="row-between">
-                    <div className="row-gap">
-                      <span style={{ fontWeight: 600, fontSize: 13 }}>{p.displayName}</span>
-                      <span className="mono-text muted-text">{p.id}</span>
+                    <div className="row-gap" style={{ minWidth: 0 }}>
                       {p.circuitBreakerTripped ? (
-                        <span className="badge badge-danger">
-                          <ShieldAlert size={11} />
-                          风控熔断中
-                        </span>
+                        <ShieldAlert size={14} style={{ color: "var(--danger-fg)", flexShrink: 0 }} />
                       ) : p.available ? (
-                        <span className="badge badge-ok">
-                          <CheckCircle2 size={11} />
-                          已检测到
-                        </span>
+                        <CheckCircle2 size={14} style={{ color: "var(--ok-fg)", flexShrink: 0 }} />
                       ) : (
-                        <span className="badge badge-warn">
-                          <AlertCircle size={11} />
-                          未安装
-                        </span>
+                        <AlertCircle size={14} style={{ color: "var(--ink-muted)", flexShrink: 0 }} />
                       )}
+                      <strong style={{ fontSize: 13 }}>{p.displayName}</strong>
+                      <span className="mono-text muted-text" style={{ fontSize: 11.5 }}>
+                        {p.command.join(" ")}
+                      </span>
                     </div>
-
                     <div className="row-gap">
                       {p.circuitBreakerTripped && (
                         <button
                           type="button"
-                          className="btn btn-sm"
-                          onClick={() => onResetCircuitBreaker(p.id)}
+                          className="btn btn-danger btn-sm"
+                          onClick={() => void onResetCircuitBreaker(p.id)}
                         >
                           <RotateCcw size={12} />
-                          重置熔断
+                          手动解除熔断
                         </button>
                       )}
                       {!p.builtin && (
                         <button
                           type="button"
                           className="btn btn-ghost btn-sm"
-                          onClick={() => onDeleteCustomProvider(p.id)}
+                          onClick={() => void onDeleteCustomProvider(p.id)}
+                          aria-label={`删除 ${p.displayName}`}
                         >
-                          <Trash2 size={13} />
+                          <Trash2 size={12} />
                         </button>
                       )}
                     </div>
                   </div>
-                  <div className="muted-text" style={{ fontSize: 12 }}>
-                    {p.description}
-                  </div>
-                  {p.resolvedPath && (
-                    <div className="mono-text muted-text truncate" title={p.resolvedPath}>
-                      路径：{p.resolvedPath}
-                    </div>
-                  )}
                   {p.circuitBreakerTripped && p.circuitBreakerReason && (
-                    <div className="alert-banner" style={{ marginTop: 4, padding: "8px 10px" }}>
+                    <div className="alert-banner" style={{ fontSize: 12 }}>
                       {p.circuitBreakerReason}
                     </div>
                   )}
@@ -541,23 +656,18 @@ export const RoleModal: React.FC<RoleModalProps> = ({
             </div>
           </div>
 
-          <div className="row-between" style={{ paddingTop: 6, borderTop: "1px solid var(--border)" }}>
-            <span className="muted-text" style={{ fontSize: 12 }}>
-              单 Provider 串行保护，蜂群模式优先分散至多个已就绪 CLI 并发冲锋。
-            </span>
-            <div className="row-gap">
-              <button type="button" className="btn" onClick={onClose}>
-                取消
-              </button>
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={handleSave}
-                disabled={saving}
-              >
-                {saving ? "保存中…" : "保存配置"}
-              </button>
-            </div>
+          <div className="row-end" style={{ paddingTop: 4 }}>
+            <button type="button" className="btn btn-ghost" onClick={onClose}>
+              取消
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={saving}
+              onClick={handleSave}
+            >
+              {saving ? "保存中…" : "保存配置"}
+            </button>
           </div>
         </div>
       </div>

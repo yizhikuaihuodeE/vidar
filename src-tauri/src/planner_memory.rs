@@ -134,17 +134,18 @@ impl PlannerMemoryStore {
         let _g = self.io_lock.lock().expect("planner memory lock poisoned");
         let Ok(raw) = fs::read_to_string(&self.file_path) else {
             return PlannerMemoryDisk {
-                notes: vec![PlannerNote {
-                    id: "PM-001".into(),
-                    category: "表达偏好".into(),
-                    title: "方案面向人阅读".into(),
-                    content: "给用户汇报方案时优先使用通俗简体中文，讲清做完后的实际效果与关键建议，少堆砌底层术语。".into(),
-                    updated_at: Local::now().format("%Y-%m-%d").to_string(),
-                }],
+                notes: Vec::new(),
                 cached_profile: None,
             };
         };
-        serde_json::from_str(&raw).unwrap_or_default()
+        let mut parsed: PlannerMemoryDisk = serde_json::from_str(&raw).unwrap_or_default();
+        // 自动移除旧版硬编码的 PM-001「少堆砌底层术语」默认注入，改为由 USER_PROFILE.md 与模式开关透明控制
+        parsed.notes.retain(|n| {
+            !(n.id == "PM-001"
+                && n.title == "方案面向人阅读"
+                && n.content.contains("少堆砌底层术语"))
+        });
+        parsed
     }
 
     fn write_disk(&self, disk: &PlannerMemoryDisk) -> Result<(), String> {
@@ -330,7 +331,7 @@ mod tests {
         let added = store
             .add_note("个人偏好", "偏好轻量化方案", "尽量不引入重型第三方依赖")
             .unwrap();
-        assert_eq!(added.id, "PM-002");
+        assert_eq!(added.id, "PM-001");
 
         let ctx = store.build_planner_context_block(&settings, &mem, "设计轻量化桌面端");
         assert!(ctx.contains("本机环境画像"));

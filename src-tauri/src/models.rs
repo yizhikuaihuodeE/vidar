@@ -148,13 +148,31 @@ pub enum WorkflowMode {
     Rigorous,
 }
 
+/// 交互表达模式：开发者模式（透明原始流 + 可编辑 Plan） vs 省心模式（面向非技术用户的白话预期）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum ExperienceMode {
+    #[default]
+    Developer,
+    Guided,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
     pub recent_projects: Vec<String>,
     pub roles: RoleAssignment,
     pub workflow_mode: WorkflowMode,
+    /// "system" | "light" | "dark"
     pub theme: String,
+    #[serde(default)]
+    pub experience_mode: ExperienceMode,
+    /// 遇瞬时网络断流（如 No response.create frame / EOF）时允许温和重试（最多 2 次，严禁触发风控重试）
+    #[serde(default)]
+    pub auto_retry_transient: bool,
+    /// OpenCode 独立纯净隔离模式（--standalone + 独立空插件配置目录，防止被桌面端计划/护盾插件锁死且支持随时急停）
+    #[serde(default = "default_true")]
+    pub opencode_isolate_plugins: bool,
     pub providers: Vec<ProviderConfig>,
     pub circuit_breaker_keywords: Vec<String>,
     /// 用户主动关闭过的一次性提示 ID（如 "role_cost_tip"）
@@ -320,6 +338,10 @@ pub struct WorkerRunResult {
     pub estimated_tokens: usize,
     pub error: Option<String>,
     pub circuit_breaker_tripped: bool,
+    #[serde(default)]
+    pub transient_disconnect: bool,
+    #[serde(default)]
+    pub mounted_skills: Vec<String>,
     pub output_preview: String,
     pub plan_proposal: Option<PlanProposal>,
 }
@@ -470,4 +492,177 @@ pub struct CircuitBreakerRecord {
     pub raw_excerpt: String,
     pub log_path: Option<String>,
     pub tripped_at: String,
+}
+
+// ---------------- v0.2.0 透明对话式会话 ----------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatMessage {
+    pub id: String,
+    /// "user" | "planner" | "builder" | "reviewer" | "system"
+    pub role: String,
+    /// "plan" | "build" | "review"
+    pub stage: String,
+    pub content: String,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub model_used: String,
+    #[serde(default)]
+    pub duration_sec: f64,
+    #[serde(default = "default_true")]
+    pub ok: bool,
+    #[serde(default)]
+    pub transient_disconnect: bool,
+    #[serde(default)]
+    pub changed_files: Vec<String>,
+    #[serde(default)]
+    pub mounted_skills: Vec<String>,
+    #[serde(default)]
+    pub plan_proposal: Option<PlanProposal>,
+    #[serde(default)]
+    pub how_to_use: String,
+    #[serde(default)]
+    pub run_log_path: String,
+    pub timestamp: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatSession {
+    pub id: String,
+    pub title: String,
+    pub project_dir: String,
+    pub created_at: String,
+    pub updated_at: String,
+    /// "plan" | "build" | "review"
+    #[serde(default = "default_stage")]
+    pub active_stage: String,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub messages: Vec<ChatMessage>,
+}
+
+fn default_stage() -> String {
+    "plan".into()
+}
+
+// ---------------- v0.2.0 跨 Agent 记忆中心与历史压缩 ----------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IngestSourceStats {
+    pub source: String,
+    pub label: String,
+    pub sessions_count: usize,
+    pub messages_count: usize,
+    pub last_synced_at: String,
+    pub detected_roots: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CrossAgentMemoryHit {
+    pub id: i64,
+    pub source: String,
+    pub project_name: String,
+    pub session_id: String,
+    pub role: String,
+    pub content: String,
+    pub timestamp: String,
+    pub score: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeterministicDigest {
+    pub bucket: String,
+    pub total_messages: usize,
+    pub sources: Vec<String>,
+    pub highlights: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryHubState {
+    pub stats: Vec<IngestSourceStats>,
+    pub total_messages: usize,
+    pub user_profile_md: String,
+    pub project_memory_md: String,
+    pub digests: Vec<DeterministicDigest>,
+    pub last_synced_at: String,
+    pub last_compacted_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompactionResult {
+    pub ok: bool,
+    pub provider: String,
+    pub used_llm: bool,
+    pub source_messages_count: usize,
+    pub user_profile_md: String,
+    pub project_memory_md: String,
+    pub summary: String,
+}
+
+// ---------------- v0.2.0 统一 Skills 中心与自进化沉淀 ----------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillTargetInfo {
+    pub agent_id: String,
+    pub label: String,
+    pub skills_dir: String,
+    pub available: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillEntry {
+    pub id: String,
+    pub slug: String,
+    pub name: String,
+    pub description: String,
+    pub source_agent: String,
+    /// "global" | "project"
+    pub scope: String,
+    pub path: String,
+    pub content: String,
+    pub synced_targets: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillSyncResult {
+    pub skill_slug: String,
+    pub target_agent: String,
+    /// "symlink" | "copy"
+    pub method: String,
+    pub target_path: String,
+    pub ok: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillsHubState {
+    pub skills: Vec<SkillEntry>,
+    pub agent_targets: Vec<SkillTargetInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillDraftResult {
+    pub slug: String,
+    pub name: String,
+    pub description: String,
+    pub content: String,
+    pub used_llm: bool,
 }

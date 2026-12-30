@@ -95,7 +95,6 @@ fn extra_candidates_for(provider_id: &str) -> Vec<PathBuf> {
         if let Ok(app_data) = env::var("APPDATA") {
             let npm = PathBuf::from(app_data).join("npm");
             match provider_id {
-                "gemini" => paths.push(npm.join("gemini.cmd")),
                 "codex" => paths.push(npm.join("codex.cmd")),
                 "claude" => paths.push(npm.join("claude.cmd")),
                 _ => {}
@@ -128,6 +127,26 @@ fn extra_candidates_for(provider_id: &str) -> Vec<PathBuf> {
     paths
 }
 
+/// 为 OpenCode 准备独立纯净的配置目录（plugins: [] + mcp: {}），
+/// 彻底屏蔽桌面端计划/护盾插件与重型 MCP，同时绝不触碰任何外部凭证文件。
+pub fn ensure_opencode_clean_config_dir(state_dir: &Path) -> PathBuf {
+    let dir = state_dir.join("opencode-clean");
+    let _ = fs::create_dir_all(&dir);
+    let cfg = dir.join("opencode.json");
+    let clean_json = r#"{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [],
+  "mcp": {
+    "servers": {}
+  }
+}
+"#;
+    if !cfg.is_file() {
+        let _ = fs::write(&cfg, clean_json);
+    }
+    dir
+}
+
 pub fn builtin_providers() -> Vec<ProviderConfig> {
     let mut agy_roles = HashMap::new();
     agy_roles.insert("plan".into(), vec!["--mode".into(), "plan".into()]);
@@ -137,21 +156,13 @@ pub fn builtin_providers() -> Vec<ProviderConfig> {
         vec!["--mode".into(), "accept-edits".into()],
     );
 
-    let mut gemini_roles = HashMap::new();
-    gemini_roles.insert("plan".into(), vec!["--approval-mode".into(), "plan".into()]);
-    gemini_roles.insert(
-        "review".into(),
-        vec!["--approval-mode".into(), "plan".into()],
-    );
-    gemini_roles.insert(
-        "implement".into(),
-        vec!["--approval-mode".into(), "auto_edit".into()],
-    );
-
     let mut opencode_roles = HashMap::new();
-    opencode_roles.insert("plan".into(), vec![]);
-    opencode_roles.insert("review".into(), vec![]);
-    opencode_roles.insert("implement".into(), vec!["--auto".into()]);
+    opencode_roles.insert("plan".into(), vec!["--agent".into(), "plan".into()]);
+    opencode_roles.insert("review".into(), vec!["--agent".into(), "plan".into()]);
+    opencode_roles.insert(
+        "implement".into(),
+        vec!["--agent".into(), "build".into(), "--auto".into()],
+    );
 
     let mut codex_roles = HashMap::new();
     codex_roles.insert("plan".into(), vec!["--sandbox".into(), "read-only".into()]);
@@ -172,28 +183,27 @@ pub fn builtin_providers() -> Vec<ProviderConfig> {
     );
     claude_roles.insert("implement".into(), vec![]);
 
-    let full_efforts = vec![
+    let opencode_efforts = vec![
         "low".into(),
         "medium".into(),
         "high".into(),
         "xhigh".into(),
-        "max".into(),
     ];
 
     vec![
         ProviderConfig {
             id: "agy".into(),
             display_name: "Antigravity (agy)".into(),
-            description: "Google Antigravity 官方 CLI，支持 --model 与 --effort 独立选型".into(),
+            description: "Google Antigravity 官方 CLI，模型 ID 已内置思考强度（如 -high/-xhigh）".into(),
             command: vec!["agy".into(), "--output-format".into(), "text".into()],
             mode: CliMode::Arg,
             prompt_flag: Some("-p".into()),
             stdin_prompt_flag: None,
             stdin_prompt_text: String::new(),
             model_flag: Some("--model".into()),
-            effort_flag: Some("--effort".into()),
-            effort_style: EffortStyle::Flag,
-            supported_efforts: full_efforts.clone(),
+            effort_flag: None,
+            effort_style: EffortStyle::None,
+            supported_efforts: Vec::new(),
             role_args: agy_roles,
             max_concurrency: 1,
             cooldown_sec: 4.0,
@@ -204,9 +214,10 @@ pub fn builtin_providers() -> Vec<ProviderConfig> {
         ProviderConfig {
             id: "opencode".into(),
             display_name: "OpenCode CLI".into(),
-            description: "OpenCode 无头模式（--archived 不污染会话列表），支持 -m provider/model#variant".into(),
+            description: "OpenCode 独立沙箱模式（--standalone 可瞬间急停，默认屏蔽桌面插件防锁死）".into(),
             command: vec![
                 "opencode".into(),
+                "--standalone".into(),
                 "run".into(),
                 "--archived".into(),
                 "--format".into(),
@@ -219,35 +230,10 @@ pub fn builtin_providers() -> Vec<ProviderConfig> {
             model_flag: Some("-m".into()),
             effort_flag: None,
             effort_style: EffortStyle::ModelHash,
-            supported_efforts: full_efforts,
+            supported_efforts: opencode_efforts,
             role_args: opencode_roles,
-            max_concurrency: 1,
-            cooldown_sec: 3.0,
-            timeout_sec: 0,
-            enabled: true,
-            builtin: true,
-        },
-        ProviderConfig {
-            id: "gemini".into(),
-            display_name: "Gemini CLI".into(),
-            description: "Google Gemini 官方无头 CLI，支持 -m 指定模型，适合独立交叉复核".into(),
-            command: vec![
-                "gemini".into(),
-                "--skip-trust".into(),
-                "-o".into(),
-                "text".into(),
-            ],
-            mode: CliMode::StdinWithArg,
-            prompt_flag: None,
-            stdin_prompt_flag: Some("-p".into()),
-            stdin_prompt_text: "请严格按照标准输入（stdin）中提供的任务包与约束执行。".into(),
-            model_flag: Some("-m".into()),
-            effort_flag: None,
-            effort_style: EffortStyle::None,
-            supported_efforts: Vec::new(),
-            role_args: gemini_roles,
-            max_concurrency: 1,
-            cooldown_sec: 3.0,
+            max_concurrency: 4, // 支持 Swarm It! 多路独立 --standalone 并发执行
+            cooldown_sec: 2.0,
             timeout_sec: 0,
             enabled: true,
             builtin: true,
@@ -266,8 +252,8 @@ pub fn builtin_providers() -> Vec<ProviderConfig> {
             effort_style: EffortStyle::None,
             supported_efforts: vec!["low".into(), "medium".into(), "high".into()],
             role_args: codex_roles,
-            max_concurrency: 1,
-            cooldown_sec: 5.0,
+            max_concurrency: 2,
+            cooldown_sec: 3.0,
             timeout_sec: 0,
             enabled: true,
             builtin: true,
@@ -291,8 +277,8 @@ pub fn builtin_providers() -> Vec<ProviderConfig> {
             effort_style: EffortStyle::None,
             supported_efforts: Vec::new(),
             role_args: claude_roles,
-            max_concurrency: 1,
-            cooldown_sec: 4.0,
+            max_concurrency: 2,
+            cooldown_sec: 3.0,
             timeout_sec: 0,
             enabled: true,
             builtin: true,
@@ -319,14 +305,16 @@ pub fn resolve_provider_executable(provider: &ProviderConfig) -> Option<PathBuf>
 /// 异步实时探测指定 Provider 本机可用的模型列表（带 12 秒超时，绝不阻塞 UI 线程）。
 pub async fn list_provider_models_async(
     provider: &ProviderConfig,
+    state_dir: &Path,
+    opencode_isolate_plugins: bool,
 ) -> Result<Vec<ProviderModelOption>, String> {
     let Some(exec_path) = resolve_provider_executable(provider) else {
         return Ok(Vec::new());
     };
 
     let args: &[&str] = match provider.id.as_str() {
-        "agy" | "opencode" => &["models"],
-        "gemini" => &["--list-models"],
+        "agy" => &["models"],
+        "opencode" => &["--standalone", "models"],
         _ => return Ok(Vec::new()),
     };
 
@@ -336,6 +324,10 @@ pub async fn list_provider_models_async(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    if provider.id == "opencode" && opencode_isolate_plugins {
+        let clean_dir = ensure_opencode_clean_config_dir(state_dir);
+        cmd.env("OPENCODE_CONFIG_DIR", clean_dir);
+    }
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
@@ -348,33 +340,48 @@ pub async fn list_provider_models_async(
     Ok(parse_cli_models_output(&provider.id, &stdout))
 }
 
+pub fn strip_ansi_codes(input: &str) -> String {
+    let re = Regex::new(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+        .expect("valid ansi regex");
+    re.replace_all(input, "").to_string()
+}
+
 pub fn parse_cli_models_output(provider_id: &str, stdout: &str) -> Vec<ProviderModelOption> {
+    let clean_stdout = strip_ansi_codes(stdout);
     let mut options = Vec::new();
     match provider_id {
         "agy" => {
-            for line in stdout.lines() {
+            // 兼容 Windows Tab 分隔与 Linux/TTY 多空格列对齐（如 `gemini-4-neon-high         Gemini Neon (High)`）
+            let col_sep = Regex::new(r"(?:\t+|\s{2,})").expect("valid agy col sep");
+            let id_re = Regex::new(r"^[a-zA-Z0-9][a-zA-Z0-9._:/-]{1,}$").expect("valid agy id re");
+            for line in clean_stdout.lines() {
                 let trimmed = line.trim();
-                if trimmed.is_empty() || trimmed.starts_with("Fetching") {
+                if trimmed.is_empty()
+                    || trimmed.starts_with("Fetching")
+                    || trimmed.starts_with("Available")
+                    || trimmed.starts_with("MODEL")
+                    || trimmed.starts_with("---")
+                {
                     continue;
                 }
-                if let Some((id, label)) = trimmed.split_once('\t') {
-                    let clean_id = id.trim();
-                    let clean_label = label.trim();
-                    if !clean_id.is_empty() {
-                        options.push(ProviderModelOption {
-                            id: clean_id.to_string(),
-                            label: if clean_label.is_empty() {
-                                clean_id.to_string()
-                            } else {
-                                format!("{clean_label} ({clean_id})")
-                            },
-                        });
-                    }
+                let mut parts = col_sep.splitn(trimmed, 2);
+                let raw_id = parts.next().unwrap_or("").trim();
+                let raw_label = parts.next().unwrap_or("").trim();
+                if raw_id.is_empty() || !id_re.is_match(raw_id) {
+                    continue;
                 }
+                options.push(ProviderModelOption {
+                    id: raw_id.to_string(),
+                    label: if raw_label.is_empty() {
+                        raw_id.to_string()
+                    } else {
+                        format!("{raw_label} ({raw_id})")
+                    },
+                });
             }
         }
         "opencode" => {
-            for line in stdout.lines() {
+            for line in clean_stdout.lines() {
                 let trimmed = line.trim();
                 if trimmed.is_empty() || trimmed.contains(' ') || !trimmed.contains('/') {
                     continue;
@@ -383,24 +390,6 @@ pub fn parse_cli_models_output(provider_id: &str, stdout: &str) -> Vec<ProviderM
                     id: trimmed.to_string(),
                     label: trimmed.to_string(),
                 });
-            }
-        }
-        "gemini" => {
-            let re = Regex::new(r"^([a-zA-Z0-9._-]+)\s+\((.+)\)$").expect("valid gemini model re");
-            for line in stdout.lines() {
-                let trimmed = line.trim();
-                if let Some(cap) = re.captures(trimmed) {
-                    let id = cap[1].trim();
-                    let desc = cap[2].trim();
-                    options.push(ProviderModelOption {
-                        id: id.to_string(),
-                        label: if desc == id {
-                            id.to_string()
-                        } else {
-                            format!("{desc} ({id})")
-                        },
-                    });
-                }
             }
         }
         _ => {}
@@ -476,9 +465,9 @@ pub fn default_settings() -> AppSettings {
             .unwrap_or_else(|| fallback.to_string())
     };
 
-    let planner_id = pick(&["agy", "claude", "gemini", "opencode"], "agy");
-    let builder_id = pick(&["opencode", "agy", "claude", "codex"], "agy");
-    let reviewer_id = pick(&["gemini", "codex", "claude", "agy"], "gemini");
+    let planner_id = pick(&["agy", "claude", "codex", "opencode"], "agy");
+    let builder_id = pick(&["opencode", "codex", "agy", "claude"], "opencode");
+    let reviewer_id = pick(&["codex", "agy", "claude", "opencode"], "agy");
 
     AppSettings {
         recent_projects: Vec::new(),
@@ -486,12 +475,12 @@ pub fn default_settings() -> AppSettings {
             planner: RoleSlotConfig {
                 provider_id: planner_id,
                 model: String::new(),
-                effort: "high".into(),
+                effort: String::new(),
             },
             builder: RoleSlotConfig {
                 provider_id: builder_id,
                 model: String::new(),
-                effort: "medium".into(),
+                effort: String::new(),
             },
             reviewer: RoleSlotConfig {
                 provider_id: reviewer_id,
@@ -500,7 +489,10 @@ pub fn default_settings() -> AppSettings {
             },
         },
         workflow_mode: WorkflowMode::Rigorous,
-        theme: "light".into(),
+        theme: "system".into(),
+        experience_mode: crate::models::ExperienceMode::Developer,
+        auto_retry_transient: false,
+        opencode_isolate_plugins: true,
         providers,
         circuit_breaker_keywords: default_circuit_breaker_keywords(),
         dismissed_tips: Vec::new(),
@@ -524,26 +516,65 @@ pub fn load_settings(state_dir: &Path) -> AppSettings {
         return default_settings();
     };
 
-    // 将内置适配器的新增能力字段（modelFlag/effortStyle/不限时默认）无缝同步到旧版配置
+    // 彻底移除旧版内置的 gemini 适配器，并自动升级 agy / opencode 独立沙箱配置
+    loaded.providers.retain(|p| !(p.builtin && p.id == "gemini"));
+
     for builtin in builtin_providers() {
         if let Some(existing) = loaded.providers.iter_mut().find(|p| p.id == builtin.id) {
             if existing.model_flag.is_none() {
                 existing.model_flag = builtin.model_flag;
             }
-            if existing.effort_flag.is_none() {
-                existing.effort_flag = builtin.effort_flag;
-            }
-            if existing.effort_style == EffortStyle::None && builtin.effort_style != EffortStyle::None {
-                existing.effort_style = builtin.effort_style;
-            }
-            if existing.supported_efforts.is_empty() && !builtin.supported_efforts.is_empty() {
+            if existing.builtin && existing.id == "agy" {
+                existing.effort_flag = None;
+                existing.effort_style = EffortStyle::None;
+                existing.supported_efforts.clear();
+                existing.description = builtin.description;
+            } else if existing.builtin && existing.id == "opencode" {
+                existing.command = builtin.command;
+                existing.role_args = builtin.role_args;
                 existing.supported_efforts = builtin.supported_efforts;
+                existing.max_concurrency = builtin.max_concurrency;
+                existing.description = builtin.description;
+            } else {
+                if existing.effort_flag.is_none() {
+                    existing.effort_flag = builtin.effort_flag;
+                }
+                if existing.effort_style == EffortStyle::None
+                    && builtin.effort_style != EffortStyle::None
+                {
+                    existing.effort_style = builtin.effort_style;
+                }
+                if existing.supported_efforts.is_empty() && !builtin.supported_efforts.is_empty() {
+                    existing.supported_efforts = builtin.supported_efforts;
+                }
             }
             if existing.builtin && existing.timeout_sec == 300 {
                 existing.timeout_sec = 0;
             }
         } else {
             loaded.providers.push(builtin);
+        }
+    }
+
+    // 若旧配置中某个角色仍指向已移除的 gemini，自动平滑迁移到已就绪主力 CLI
+    let fallback_id = loaded
+        .providers
+        .iter()
+        .find(|p| resolve_provider_executable(p).is_some())
+        .map(|p| p.id.clone())
+        .unwrap_or_else(|| "agy".into());
+    for slot in [
+        &mut loaded.roles.planner,
+        &mut loaded.roles.builder,
+        &mut loaded.roles.reviewer,
+    ] {
+        if slot.provider_id == "gemini" {
+            slot.provider_id = fallback_id.clone();
+            slot.model.clear();
+            slot.effort.clear();
+        }
+        if slot.provider_id == "agy" {
+            slot.effort.clear();
         }
     }
     if loaded.circuit_breaker_keywords.is_empty() {
@@ -587,20 +618,23 @@ mod tests {
     }
 
     #[test]
-    fn parses_real_agy_opencode_and_gemini_model_lists() {
-        let agy_out = "Fetching available models...\ngemini-4-neon-xhigh\tGemini Neon (XHigh)\nclaude-opus-5-5-high\tClaude Opus 5.5 (High)\n";
+    fn parses_real_agy_and_opencode_model_lists() {
+        // 同时测试 Windows Tab 格式与 Linux 多空格对齐 + ANSI 颜色码格式
+        let agy_out = "Fetching available models...\n\
+            gemini-4-neon-xhigh\tGemini Neon (XHigh)\n\
+            \x1b[36mgemini-4-neon-high\x1b[0m         Gemini Neon (High)\n\
+            claude-opus-5-5-high       Claude Opus 5.5 (High)\n\
+            gemini-pro-orchestrator    Orchestrator (Carbon)\n";
         let agy = parse_cli_models_output("agy", agy_out);
-        assert_eq!(agy.len(), 2);
+        assert_eq!(agy.len(), 4);
         assert_eq!(agy[0].id, "gemini-4-neon-xhigh");
+        assert_eq!(agy[1].id, "gemini-4-neon-high");
+        assert_eq!(agy[1].label, "Gemini Neon (High) (gemini-4-neon-high)");
+        assert_eq!(agy[3].id, "gemini-pro-orchestrator");
 
         let oc_out = "opencode-go/deepseek-v4.1-flash\nrivo/gpt-6.3-astra\n";
         let oc = parse_cli_models_output("opencode", oc_out);
         assert_eq!(oc.len(), 2);
         assert_eq!(oc[1].id, "rivo/gpt-6.3-astra");
-
-        let gm_out = "Available Gemini Models:\n\nauto (Auto)\n  Description: test\ngemini-2.5-pro (gemini-2.5-pro)\n";
-        let gm = parse_cli_models_output("gemini", gm_out);
-        assert_eq!(gm.len(), 2);
-        assert_eq!(gm[1].id, "gemini-2.5-pro");
     }
 }

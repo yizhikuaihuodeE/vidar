@@ -1,16 +1,23 @@
 //! Tauri IPC Command 注册层：将前端操作安全桥接到 Rust 内核模块。
 
-use crate::config::{list_provider_models_async, probe_provider_statuses, save_settings};
+use crate::config::{
+    ensure_opencode_clean_config_dir, list_provider_models_async, probe_provider_statuses,
+    save_settings,
+};
 use crate::guardrails::GuardrailManager;
 use crate::memory::MemoryStore;
 use crate::models::{
-    AppSettings, BootstrapState, CrossReviewResult, DecisionEntry, GitDiffInfo, HistoryRecord,
+    AppSettings, BootstrapState, ChatMessage, ChatSession, CompactionResult, CrossAgentMemoryHit,
+    CrossReviewResult, DecisionEntry, ExperienceMode, GitDiffInfo, HistoryRecord, MemoryHubState,
     MemoryMatch, PlannerMemoryBundle, PlannerNote, ProviderConfig, ProviderModelOption,
-    RevisionPrepared, RoleAssignment, SnapshotRecord, StreamLogEvent, SwarmRunResult,
-    SwarmStreamEvent, WorkerRunResult, WorkflowMode, WorkspaceState,
+    RevisionPrepared, RoleAssignment, SkillDraftResult, SkillEntry, SkillSyncResult,
+    SkillsHubState, SnapshotRecord, StreamLogEvent, SwarmRunResult, SwarmStreamEvent,
+    WorkerRunResult, WorkflowMode, WorkspaceState,
 };
 use crate::planner_memory::PlannerMemoryStore;
 use crate::runner::{self, LogEmitter, SwarmEmitter};
+use crate::session_ingest::CrossMemoryHub;
+use crate::skills_hub;
 use crate::workspace::{
     accept_current_delivery, append_history_record, create_git_snapshot, delete_history_record,
     get_git_diff, init_git_repository, inspect_workspace_state, mark_history_accepted,
@@ -30,6 +37,7 @@ pub struct AppState {
     pub guardrails: GuardrailManager,
     pub memory: MemoryStore,
     pub planner_memory: PlannerMemoryStore,
+    pub cross_memory: CrossMemoryHub,
     pub active_cancel: Mutex<Option<watch::Sender<bool>>>,
     pub models_cache: Mutex<HashMap<String, Vec<ProviderModelOption>>>,
 }
@@ -85,23 +93,42 @@ pub fn get_bootstrap_state(state: State<'_, AppState>) -> Result<BootstrapState,
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub fn update_preferences(
     roles: RoleAssignment,
     workflow_mode: WorkflowMode,
     theme: String,
     auto_snapshot_before_run: Option<bool>,
+    experience_mode: Option<ExperienceMode>,
+    auto_retry_transient: Option<bool>,
+    opencode_isolate_plugins: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<BootstrapState, String> {
     let mut settings = state.settings.lock().map_err(|_| "配置锁异常".to_string())?;
     settings.roles = roles;
     settings.workflow_mode = workflow_mode;
-    settings.theme = if theme == "dark" {
-        "dark".into()
-    } else {
-        "light".into()
+    settings.theme = match theme.as_str() {
+        "dark" => "dark".into(),
+        "light" => "light".into(),
+        _ => "system".into(),
     };
     if let Some(auto_snap) = auto_snapshot_before_run {
         settings.auto_snapshot_before_run = auto_snap;
+    }
+    if let Some(exp) = experience_mode {
+        settings.experience_mode = exp;
+    }
+    if let Some(retry) = auto_retry_transient {
+        settings.auto_retry_transient = retry;
+    }
+    if let Some(isolate) = opencode_isolate_plugins {
+        if settings.opencode_isolate_plugins != isolate {
+            // 切换隔离模式后清空 opencode 模型缓存，确保立刻拉到对应环境的模型列表
+            if let Ok(mut cache) = state.models_cache.lock() {
+                cache.remove("opencode");
+            }
+        }
+        settings.opencode_isolate_plugins = isolate;
     }
     save_settings(&state.state_dir, &settings)?;
     let snapshot = settings.clone();
@@ -143,11 +170,14 @@ pub async fn fetch_provider_models(
         }
     }
 
-    let provider = {
+    let (provider, isolate_oc) = {
         let settings = state.settings.lock().map_err(|_| "配置锁异常".to_string())?;
-        find_provider(&settings, &provider_id)?
+        (
+            find_provider(&settings, &provider_id)?,
+            settings.opencode_isolate_plugins,
+        )
     };
-    let models = list_provider_models_async(&provider).await?;
+    let models = list_provider_models_async(&provider, &state.state_dir, isolate_oc).await?;
     if let Ok(mut cache) = state.models_cache.lock() {
         cache.insert(provider_id, models.clone());
     }
@@ -442,7 +472,7 @@ pub async fn run_worker(
     state: State<'_, AppState>,
 ) -> Result<WorkerRunResult, String> {
     let resolved = resolve_project_dir(&project_dir)?;
-    let (settings_clone, provider, keywords, auto_snap) = {
+    let (settings_clone, provider, keywords, auto_snap, exp_mode, auto_retry, isolate_oc) = {
         let settings = state.settings.lock().map_err(|_| "配置锁异常".to_string())?;
         let p = find_provider(&settings, &provider_id)?;
         (
@@ -450,18 +480,48 @@ pub async fn run_worker(
             p,
             settings.circuit_breaker_keywords.clone(),
             settings.auto_snapshot_before_run,
+            settings.experience_mode.clone(),
+            settings.auto_retry_transient,
+            settings.opencode_isolate_plugins,
         )
     };
+    let clean_oc_dir = if isolate_oc {
+        Some(ensure_opencode_clean_config_dir(&state.state_dir))
+    } else {
+        None
+    };
 
-    // 策划师独享：自动注入本机画像 + 策划师长期记忆 + 历史项目与跨项目经验
-    let planner_ctx = if role == "plan" {
-        Some(state.planner_memory.build_planner_context_block(
+    // 跨 Agent 共享记忆（USER_PROFILE + PROJECT_MEMORY + 只读历史召回）+ 策划师本机画像
+    let mut mem_blocks = Vec::new();
+    let shared_mem = state
+        .cross_memory
+        .build_shared_context_block(Some(&resolved.to_string_lossy()), &instruction);
+    if !shared_mem.trim().is_empty() {
+        mem_blocks.push(shared_mem);
+    }
+    if role == "plan" {
+        let planner_block = state.planner_memory.build_planner_context_block(
             &settings_clone,
             &state.memory,
             &instruction,
-        ))
-    } else {
+        );
+        if !planner_block.trim().is_empty() {
+            mem_blocks.push(planner_block);
+        }
+    }
+    let merged_mem_ctx = if mem_blocks.is_empty() {
         None
+    } else {
+        Some(mem_blocks.join("\n\n"))
+    };
+
+    // Hermes Router 懒加载：仅按需挂载最相关的 Top 2 Skill（保护 Prompt Cache）
+    let (mounted_skills, skills_block) =
+        skills_hub::route_relevant_skills(&instruction, Some(&resolved), 2);
+    let skills_opt = if skills_block.is_empty() {
+        None
+    } else {
+        Some(skills_block)
     };
 
     let guardrails = state.guardrails.clone();
@@ -474,13 +534,18 @@ pub async fn run_worker(
         &role,
         model.as_deref().unwrap_or(""),
         effort.as_deref().unwrap_or(""),
+        &exp_mode,
         &context_files,
         &instruction,
         None,
         include_review,
         role == "implement",
         auto_snap,
-        planner_ctx.as_deref(),
+        auto_retry,
+        clean_oc_dir.as_deref(),
+        merged_mem_ctx.as_deref(),
+        skills_opt.as_deref(),
+        mounted_skills,
         &guardrails,
         &keywords,
         Some(cancel_rx),
@@ -546,10 +611,21 @@ pub async fn run_cross_review(
     state: State<'_, AppState>,
 ) -> Result<CrossReviewResult, String> {
     let resolved = resolve_project_dir(&project_dir)?;
-    let (provider, keywords) = {
+    let (provider, keywords, exp_mode, auto_retry, isolate_oc) = {
         let settings = state.settings.lock().map_err(|_| "配置锁异常".to_string())?;
         let p = find_provider(&settings, &provider_id)?;
-        (p, settings.circuit_breaker_keywords.clone())
+        (
+            p,
+            settings.circuit_breaker_keywords.clone(),
+            settings.experience_mode.clone(),
+            settings.auto_retry_transient,
+            settings.opencode_isolate_plugins,
+        )
+    };
+    let clean_oc_dir = if isolate_oc {
+        Some(ensure_opencode_clean_config_dir(&state.state_dir))
+    } else {
+        None
     };
 
     let guardrails = state.guardrails.clone();
@@ -564,8 +640,11 @@ pub async fn run_cross_review(
         &provider,
         model.as_deref().unwrap_or(""),
         effort.as_deref().unwrap_or(""),
+        &exp_mode,
         &target_ref,
         extra_instruction.as_deref().unwrap_or(""),
+        auto_retry,
+        clean_oc_dir.as_deref(),
         &guardrails,
         &keywords,
         Some(cancel_rx),
@@ -619,14 +698,20 @@ pub async fn run_swarm(
     state: State<'_, AppState>,
 ) -> Result<SwarmRunResult, String> {
     let resolved = resolve_project_dir(&project_dir)?;
-    let (builder_slot, providers, keywords, auto_snap) = {
+    let (builder_slot, providers, keywords, auto_snap, isolate_oc) = {
         let settings = state.settings.lock().map_err(|_| "配置锁异常".to_string())?;
         (
             settings.roles.builder.clone(),
             settings.providers.clone(),
             settings.circuit_breaker_keywords.clone(),
             settings.auto_snapshot_before_run,
+            settings.opencode_isolate_plugins,
         )
+    };
+    let clean_oc_dir = if isolate_oc {
+        Some(ensure_opencode_clean_config_dir(&state.state_dir))
+    } else {
+        None
     };
 
     let guardrails = state.guardrails.clone();
@@ -641,6 +726,7 @@ pub async fn run_swarm(
         &builder_slot,
         &providers,
         auto_snap,
+        clean_oc_dir.as_deref(),
         &guardrails,
         &keywords,
         cancel_rx,
@@ -690,4 +776,200 @@ pub async fn run_swarm(
         }
     }
     res
+}
+
+// ---------------- v0.2.0 对话会话持久化 Commands ----------------
+
+#[tauri::command]
+pub fn list_chat_sessions(
+    project_dir: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<ChatSession>, String> {
+    let resolved = resolve_project_dir(&project_dir)?;
+    Ok(state.cross_memory.list_sessions(&resolved.to_string_lossy()))
+}
+
+#[tauri::command]
+pub fn save_chat_session(
+    mut session: ChatSession,
+    state: State<'_, AppState>,
+) -> Result<Vec<ChatSession>, String> {
+    let resolved = resolve_project_dir(&session.project_dir)?;
+    session.project_dir = resolved.to_string_lossy().to_string();
+    state.cross_memory.save_session(session)
+}
+
+#[tauri::command]
+pub fn delete_chat_session(
+    project_dir: String,
+    session_id: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<ChatSession>, String> {
+    let resolved = resolve_project_dir(&project_dir)?;
+    state
+        .cross_memory
+        .delete_session(&resolved.to_string_lossy(), &session_id)
+}
+
+#[tauri::command]
+pub fn toggle_chat_session_pin(
+    project_dir: String,
+    session_id: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<ChatSession>, String> {
+    let resolved = resolve_project_dir(&project_dir)?;
+    state
+        .cross_memory
+        .toggle_session_pin(&resolved.to_string_lossy(), &session_id)
+}
+
+// ---------------- v0.2.0 跨 Agent 记忆与压缩中心 Commands ----------------
+
+#[tauri::command]
+pub async fn sync_cross_memory(
+    project_dir: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<MemoryHubState, String> {
+    let hub = state.cross_memory.clone();
+    let proj_opt = project_dir
+        .as_deref()
+        .and_then(|p| resolve_project_dir(p).ok())
+        .map(|p| p.to_string_lossy().to_string());
+    tokio::task::spawn_blocking(move || {
+        let _ = hub.sync_all_sources();
+        hub.get_hub_state(proj_opt.as_deref())
+    })
+    .await
+    .map_err(|e| format!("后台同步跨端记忆失败：{e}"))?
+}
+
+#[tauri::command]
+pub fn get_memory_hub_state(
+    project_dir: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<MemoryHubState, String> {
+    let proj_opt = project_dir
+        .as_deref()
+        .and_then(|p| resolve_project_dir(p).ok())
+        .map(|p| p.to_string_lossy().to_string());
+    state.cross_memory.get_hub_state(proj_opt.as_deref())
+}
+
+#[tauri::command]
+pub fn search_cross_memory(
+    query: String,
+    source: Option<String>,
+    limit: Option<usize>,
+    state: State<'_, AppState>,
+) -> Result<Vec<CrossAgentMemoryHit>, String> {
+    state
+        .cross_memory
+        .search_cross_memory(&query, source.as_deref(), limit.unwrap_or(15))
+}
+
+#[tauri::command]
+pub fn save_user_profile_md(content: String, state: State<'_, AppState>) -> Result<(), String> {
+    state.cross_memory.save_user_profile(&content)
+}
+
+#[tauri::command]
+pub fn save_project_memory_md(
+    project_dir: String,
+    content: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let resolved = resolve_project_dir(&project_dir)?;
+    state
+        .cross_memory
+        .save_project_memory(&resolved.to_string_lossy(), &content)
+}
+
+#[tauri::command]
+pub async fn compact_cross_memory(
+    project_dir: Option<String>,
+    provider_id: Option<String>,
+    model: Option<String>,
+    use_llm: bool,
+    state: State<'_, AppState>,
+) -> Result<CompactionResult, String> {
+    let proj_opt = project_dir
+        .as_deref()
+        .and_then(|p| resolve_project_dir(p).ok())
+        .map(|p| p.to_string_lossy().to_string());
+
+    let provider_opt = if use_llm {
+        let settings = state.settings.lock().map_err(|_| "配置锁异常".to_string())?;
+        let pid = provider_id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| settings.roles.planner.provider_id.clone());
+        settings.providers.iter().find(|p| p.id == pid).cloned()
+    } else {
+        None
+    };
+
+    state
+        .cross_memory
+        .compact_memories(
+            proj_opt.as_deref(),
+            provider_opt.as_ref(),
+            model.as_deref().unwrap_or(""),
+        )
+        .await
+}
+
+// ---------------- v0.2.0 统一 Skills 中心与自进化闭环 Commands ----------------
+
+#[tauri::command]
+pub fn get_skills_hub(project_dir: Option<String>) -> Result<SkillsHubState, String> {
+    let resolved = project_dir
+        .as_deref()
+        .and_then(|p| resolve_project_dir(p).ok());
+    Ok(skills_hub::scan_skills_hub(resolved.as_deref()))
+}
+
+#[tauri::command]
+pub fn sync_skill_to_target(
+    skill_path: String,
+    slug: String,
+    target_agent: String,
+) -> Result<SkillSyncResult, String> {
+    skills_hub::sync_skill_to_agent(std::path::Path::new(&skill_path), &slug, &target_agent)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn save_skill_item(
+    slug: String,
+    name: String,
+    description: String,
+    body: String,
+    scope: String,
+    project_dir: Option<String>,
+    sync_targets: Vec<String>,
+) -> Result<(SkillEntry, Vec<SkillSyncResult>), String> {
+    let resolved = project_dir
+        .as_deref()
+        .and_then(|p| resolve_project_dir(p).ok());
+    skills_hub::save_skill_entry(
+        &slug,
+        &name,
+        &description,
+        &body,
+        &scope,
+        resolved.as_deref(),
+        &sync_targets,
+    )
+}
+
+#[tauri::command]
+pub fn distill_skill_draft(
+    title: String,
+    messages: Vec<ChatMessage>,
+    changed_files: Vec<String>,
+) -> Result<SkillDraftResult, String> {
+    Ok(skills_hub::distill_skill_draft_from_messages(
+        &title,
+        &messages,
+        &changed_files,
+    ))
 }

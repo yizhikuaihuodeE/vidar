@@ -20,7 +20,6 @@ pub const AGENT_DIR: &str = ".agent";
 pub const RUNS_DIR: &str = "runs";
 const SNAPSHOTS_FILE: &str = "snapshots.json";
 const HISTORY_FILE: &str = "history.json";
-const GITIGNORE_RUNS_ENTRY: &str = ".agent/runs/";
 
 const TASK_TEMPLATE: &str = "\
 # Current Task
@@ -86,7 +85,7 @@ pub fn runs_dir(project_dir: &Path) -> PathBuf {
     agent_dir(project_dir).join(RUNS_DIR)
 }
 
-/// 懒初始化 .agent/ 状态机，并幂等向 .gitignore 追加 .agent/runs/。
+/// 懒初始化 .agent/ 状态机，仅在 .agent/.gitignore 内部写入 `*` 自忽略，绝不篡改用户根目录 `.gitignore`。
 pub fn ensure_workspace_initialized(project_dir: &Path) -> Result<(), String> {
     let a_dir = agent_dir(project_dir);
     let r_dir = runs_dir(project_dir);
@@ -105,33 +104,21 @@ pub fn ensure_workspace_initialized(project_dir: &Path) -> Result<(), String> {
         }
     }
 
-    ensure_gitignore_entry(project_dir)?;
+    ensure_agent_self_gitignore(project_dir)?;
     Ok(())
 }
 
-fn ensure_gitignore_entry(project_dir: &Path) -> Result<(), String> {
-    let gi = project_dir.join(".gitignore");
-    if gi.is_file() {
-        let existing = fs::read_to_string(&gi).unwrap_or_default();
-        let has_entry = existing
-            .lines()
-            .any(|l| l.trim() == GITIGNORE_RUNS_ENTRY || l.trim() == ".agent/runs");
-        if has_entry {
-            return Ok(());
-        }
-        let sep = if existing.is_empty() || existing.ends_with('\n') {
-            ""
-        } else {
-            "\n"
-        };
-        let next = format!("{existing}{sep}\n# Vidar 原始运行日志（不入库）\n{GITIGNORE_RUNS_ENTRY}\n");
-        fs::write(&gi, next).map_err(|e| format!("更新 .gitignore 失败：{e}"))?;
-    } else if is_git_repo(project_dir) {
+/// 仅在 `.agent/.gitignore` 写入 `*`，完全零侵入、绝不修改项目根目录的 `.gitignore`。
+fn ensure_agent_self_gitignore(project_dir: &Path) -> Result<(), String> {
+    let a_dir = agent_dir(project_dir);
+    fs::create_dir_all(&a_dir).map_err(|e| format!("创建 .agent 目录失败：{e}"))?;
+    let internal_gi = a_dir.join(".gitignore");
+    if !internal_gi.is_file() {
         fs::write(
-            &gi,
-            format!("# Vidar 原始运行日志（不入库）\n{GITIGNORE_RUNS_ENTRY}\n"),
+            &internal_gi,
+            "# Vidar local workspace state — self-ignored without touching project root .gitignore\n*\n",
         )
-        .map_err(|e| format!("创建 .gitignore 失败：{e}"))?;
+        .map_err(|e| format!("写入 .agent/.gitignore 失败：{e}"))?;
     }
     Ok(())
 }
@@ -242,11 +229,7 @@ pub fn get_git_status_files(project_dir: &Path) -> Vec<String> {
             entry = rhs.trim();
         }
         let normalized = entry.trim_matches('"').replace('\\', "/");
-        if normalized == ".agent/runs"
-            || normalized.starts_with(".agent/runs/")
-            || normalized == ".agent/snapshots.json"
-            || normalized == ".agent/history.json"
-        {
+        if normalized == ".agent" || normalized.starts_with(".agent/") {
             continue;
         }
         if !normalized.is_empty() {
@@ -470,7 +453,7 @@ pub fn init_git_repository(project_dir: &Path) -> Result<String, String> {
         let _ = run_git(project_dir, &["config", "user.email", "vidar@local"]);
     }
 
-    ensure_gitignore_entry(project_dir)?;
+    ensure_agent_self_gitignore(project_dir)?;
     let _ = run_git(project_dir, &["add", "."]);
 
     // 尝试建立初始基线（空目录允许 --allow-empty），这样改动对比与快照立刻可用
@@ -1154,11 +1137,19 @@ mod tests {
         run_git(dir.path(), &["add", "."]).unwrap();
         run_git(dir.path(), &["commit", "-m", "init"]).unwrap();
 
+        let orig_gitignore = "target/\nnode_modules/\n";
+        fs::write(dir.path().join(".gitignore"), orig_gitignore).unwrap();
+
         ensure_workspace_initialized(dir.path()).unwrap();
         assert!(dir.path().join(".agent/TASK.md").is_file());
-        assert!(fs::read_to_string(dir.path().join(".gitignore"))
+        // 绝不篡改用户根目录 .gitignore，只在 .agent/.gitignore 内部自忽略
+        assert_eq!(
+            fs::read_to_string(dir.path().join(".gitignore")).unwrap(),
+            orig_gitignore
+        );
+        assert!(fs::read_to_string(dir.path().join(".agent/.gitignore"))
             .unwrap()
-            .contains(".agent/runs/"));
+            .contains('*'));
 
         let d1 = record_decision(dir.path(), "纸感视觉", "默认采用暖白浅色主题", "降低阅读疲劳").unwrap();
         let d2 = record_decision(dir.path(), "零重试", "命中 403/429 立即熔断", "保护订阅账号").unwrap();

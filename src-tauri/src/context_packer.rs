@@ -4,7 +4,7 @@
 //! 当且仅当角色为「策划师（plan）」时，额外注入受控预算的策划师独立记忆、本机画像与历史项目背景。
 //! 硬性拦截：.agent/runs/ 原始日志、.git/、路径穿越、二进制文件、.env 与密钥凭证文件。
 
-use crate::models::{GitDiffInfo, PackedContext, SkippedFileInfo};
+use crate::models::{ExperienceMode, GitDiffInfo, PackedContext, SkippedFileInfo};
 use crate::workspace::read_state_file;
 use regex::Regex;
 use std::collections::HashSet;
@@ -87,9 +87,30 @@ pub fn filter_active_review(review_text: &str) -> String {
     kept.join("\n").trim().to_string()
 }
 
-fn role_instruction(role: &str) -> &'static str {
-    match role {
-        "plan" => {
+fn role_instruction(role: &str, mode: &ExperienceMode) -> &'static str {
+    match (role, mode) {
+        ("plan", ExperienceMode::Developer) => {
+            "你是项目【策划师（Planner）】。用户是熟悉技术的开发者，请直接、精炼、专业地输出可执行技术方案，\
+             讲清架构设计、涉及文件、边界风险与验证命令，不要过度铺垫或简化技术细节。\n\
+             严禁执行终端命令或擅自修改项目文件。\n\n\
+             请按清晰 Markdown 结构输出（并在末尾附带给执行人的标准 TASK_MD 块）：\n\
+             ## 方案要点\n\
+             - [核心实现路径、数据流与模块职责]\n\n\
+             ## 风险与取舍\n\
+             - [关键边界、潜在破坏面、推荐取舍]\n\n\
+             ## 涉及范围\n\
+             [明确要改的目录/文件与禁止改动边界]\n\n\
+             <!-- TASK_MD_START -->\n\
+             # Current Task\n\
+             - **Goal**: [精炼工程目标]\n\
+             - **Scope (In)**: [允许改动的目录/文件]\n\
+             - **Scope (Out)**: [禁止触碰的部分]\n\
+             - **Acceptance Criteria**:\n\
+               1. [可验证验收标准与测试命令]\n\
+               2. [可验证验收标准 2]\n\
+             <!-- TASK_MD_END -->"
+        }
+        ("plan", ExperienceMode::Guided) => {
             "你是用户的私人【策划师（Planner）】。请站在产品与使用体验视角，用自然通俗的简体中文直接告诉用户：\
              做完后会得到什么效果、有哪些关键建议与取舍，不要堆砌冗长底层术语或代码模板。\n\
              严禁执行终端命令或擅自修改项目文件。\n\n\
@@ -110,14 +131,20 @@ fn role_instruction(role: &str) -> &'static str {
                2. [可验证验收标准 2]\n\
              <!-- TASK_MD_END -->"
         }
-        "review" => {
+        ("review", _) => {
             "你是一名独立的【检查者（Reviewer）】。\
              请严格对照 TASK.md 与 DECISIONS.md 只读审查当前改动，严禁执行终端命令或修改文件，按严重程度分级输出：\n\
              ## Blockers\n- [必须修复的问题，无则写 无]\n\n\
              ## Suggestions\n- [可优化建议]\n\n\
              ## Verified\n- [已确认达标项]"
         }
-        _ => {
+        (_, ExperienceMode::Developer) => {
+            "你是一名专注落地的【执行人（Builder）】。\
+             请严格依据 TASK.md、DECISIONS.md 与 REVIEW.md 在当前项目文件夹内完成代码或文档改动并运行测试/类型检查验证；\
+             严禁推翻 DECISIONS.md 中已拍板的约定，严禁改动 REVIEW.md 中标注为「已确认保留」的内容。\
+             交付末尾请在 How To Use 中给出精确运行命令、入口文件或验证方式。"
+        }
+        (_, ExperienceMode::Guided) => {
             "你是一名阅后即焚的【执行人（Builder）】。\
              请严格依据 TASK.md、DECISIONS.md 与 REVIEW.md 在当前项目文件夹内完成代码或文档改动并验证结果；\
              严禁推翻 DECISIONS.md 中已拍板的约定，严禁改动 REVIEW.md 中标注为「已确认保留」的内容。\
@@ -238,11 +265,13 @@ fn read_validated_file(
 pub fn pack_worker_context(
     project_dir: &Path,
     role: &str,
+    experience_mode: &ExperienceMode,
     context_files: &[String],
     extra_instruction: &str,
     diff_info: Option<&GitDiffInfo>,
     include_review: bool,
     planner_memory_context: Option<&str>,
+    shared_skills_context: Option<&str>,
     max_prompt_chars: usize,
     max_file_chars: usize,
 ) -> PackedContext {
@@ -257,19 +286,27 @@ pub fn pack_worker_context(
          - **Role**: `{role}`\n\n\
          {}",
         project_dir.display(),
-        role_instruction(role)
+        role_instruction(role, experience_mode)
     );
     sections.push(("role_header".into(), header));
 
-    // 策划师专属全局背景（本机画像 + 独立长期记忆 + 历史项目 + 关联决策）
-    if role == "plan" {
-        if let Some(mem_ctx) = planner_memory_context {
-            if !mem_ctx.trim().is_empty() {
-                sections.push((
-                    "planner_memory".into(),
-                    format!("## 策划师专属记忆与本机上下文\n\n{}", mem_ctx.trim()),
-                ));
-            }
+    // 跨 Agent 共享记忆（USER_PROFILE / PROJECT_MEMORY / 只读历史引用，严格隔离防注入）
+    if let Some(mem_ctx) = planner_memory_context {
+        if !mem_ctx.trim().is_empty() {
+            sections.push((
+                "shared_memory".into(),
+                format!("## 跨 Agent 共享记忆与环境背景（只读参考）\n\n{}", mem_ctx.trim()),
+            ));
+        }
+    }
+
+    // Hermes Router 按需懒加载命中的 Top 1~2 相关 Skill
+    if let Some(skills_ctx) = shared_skills_context {
+        if !skills_ctx.trim().is_empty() {
+            sections.push((
+                "mounted_skills".into(),
+                format!("## 按需挂载的相关 Skill 规范\n\n{}", skills_ctx.trim()),
+            ));
         }
     }
 
@@ -429,6 +466,7 @@ mod tests {
         let packed = pack_worker_context(
             dir.path(),
             "implement",
+            &ExperienceMode::Developer,
             &[
                 "notes.md".into(),
                 ".agent/runs/old.md".into(),
@@ -440,7 +478,8 @@ mod tests {
             "完善第二章节",
             None,
             true,
-            Some("SHOULD_NOT_LEAK_TO_BUILDER"),
+            Some("SHARED_MEM_OK"),
+            Some("SKILL_ROUTER_OK"),
             100_000,
             20_000,
         );
@@ -448,22 +487,40 @@ mod tests {
         assert!(packed.prompt.contains("正文内容"));
         assert!(!packed.prompt.contains("OLD_NOISE_999"));
         assert!(!packed.prompt.contains("SECRET=abc"));
-        assert!(!packed.prompt.contains("SHOULD_NOT_LEAK_TO_BUILDER"));
+        assert!(packed.prompt.contains("SHARED_MEM_OK"));
+        assert!(packed.prompt.contains("SKILL_ROUTER_OK"));
         assert!(packed.skipped_files.len() >= 5);
 
         let plan_packed = pack_worker_context(
             dir.path(),
             "plan",
+            &ExperienceMode::Guided,
             &[],
             "设计新模块",
             None,
             false,
             Some("PLANNER_LONG_TERM_MEMORY_OK"),
+            None,
             100_000,
             20_000,
         );
         assert!(plan_packed.prompt.contains("PLANNER_LONG_TERM_MEMORY_OK"));
         assert!(plan_packed.prompt.contains("预期效果"));
+
+        let dev_plan_packed = pack_worker_context(
+            dir.path(),
+            "plan",
+            &ExperienceMode::Developer,
+            &[],
+            "重构并发队列",
+            None,
+            false,
+            None,
+            None,
+            100_000,
+            20_000,
+        );
+        assert!(dev_plan_packed.prompt.contains("方案要点"));
     }
 
     #[test]

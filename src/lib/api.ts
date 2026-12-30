@@ -4,10 +4,16 @@
 
 import type {
   BootstrapState,
+  ChatMessage,
+  ChatSession,
+  CompactionResult,
+  CrossAgentMemoryHit,
   CrossReviewResult,
   DecisionEntry,
+  ExperienceMode,
   GitDiffInfo,
   HistoryRecord,
+  MemoryHubState,
   MemoryMatch,
   PlannerMemoryBundle,
   PlannerNote,
@@ -15,6 +21,10 @@ import type {
   ProviderModelOption,
   RevisionPrepared,
   RoleAssignment,
+  SkillDraftResult,
+  SkillEntry,
+  SkillSyncResult,
+  SkillsHubState,
   SnapshotRecord,
   StreamLogEvent,
   SwarmRunResult,
@@ -121,13 +131,8 @@ const demoModelsByProvider: Record<string, ProviderModelOption[]> = {
   opencode: [
     { id: "opencode-go/deepseek-v4.1-flash", label: "opencode-go/deepseek-v4.1-flash" },
     { id: "opencode-go/qwen3.7-plus", label: "opencode-go/qwen3.7-plus" },
-    { id: "rivo/gpt-6.3-astra", label: "rivo/gpt-6.3-astra" },
-    { id: "opencode/big-pickle", label: "opencode/big-pickle" },
-  ],
-  gemini: [
-    { id: "auto", label: "Auto (auto)" },
-    { id: "gemini-2.5-pro", label: "gemini-2.5-pro" },
-    { id: "gemini-3.5-flash", label: "gemini-3.5-flash" },
+    { id: "opencode-go/kimi-k3.1-pro", label: "opencode-go/kimi-k3.1-pro" },
+    { id: "opencode-go/glm-5.4", label: "opencode-go/glm-5.4" },
   ],
 };
 
@@ -140,16 +145,19 @@ let demoBootstrap: BootstrapState = {
       "~/notes/weekly-research",
     ],
     roles: {
-      planner: { providerId: "agy", model: "gemini-4-neon-high", effort: "high" },
+      planner: { providerId: "agy", model: "gemini-4-neon-high", effort: "" },
       builder: {
         providerId: "opencode",
         model: "opencode-go/deepseek-v4.1-flash",
         effort: "medium",
       },
-      reviewer: { providerId: "gemini", model: "gemini-2.5-pro", effort: "" },
+      reviewer: { providerId: "codex", model: "", effort: "" },
     },
     workflowMode: "rigorous",
-    theme: "light",
+    theme: "system",
+    experienceMode: "developer",
+    autoRetryTransient: false,
+    opencodeIsolatePlugins: true,
     dismissedTips: [],
     autoSnapshotBeforeRun: false,
     circuitBreakerKeywords: [
@@ -161,16 +169,16 @@ let demoBootstrap: BootstrapState = {
       {
         id: "agy",
         displayName: "Antigravity (agy)",
-        description: "Google Antigravity 官方 CLI，支持 --model 与 --effort 独立选型",
+        description: "Google Antigravity 官方 CLI，模型 ID 已内置思考强度（如 -high/-xhigh）",
         command: ["agy", "--output-format", "text"],
         mode: "arg",
         promptFlag: "-p",
         stdinPromptFlag: null,
         stdinPromptText: "",
         modelFlag: "--model",
-        effortFlag: "--effort",
-        effortStyle: "flag",
-        supportedEfforts: ["low", "medium", "high", "xhigh", "max"],
+        effortFlag: null,
+        effortStyle: "none",
+        supportedEfforts: [],
         roleArgs: { plan: ["--mode", "plan"], review: ["--mode", "plan"], implement: ["--mode", "accept-edits"] },
         maxConcurrency: 1,
         cooldownSec: 4,
@@ -181,8 +189,8 @@ let demoBootstrap: BootstrapState = {
       {
         id: "opencode",
         displayName: "OpenCode CLI",
-        description: "OpenCode 无头模式（--archived 不污染会话列表），支持模型与推理强度",
-        command: ["opencode", "run", "--archived", "--format", "default"],
+        description: "OpenCode 独立沙箱模式（--standalone 可随时急停，默认屏蔽桌面插件防锁死）",
+        command: ["opencode", "--standalone", "run", "--archived", "--format", "default"],
         mode: "arg",
         promptFlag: null,
         stdinPromptFlag: null,
@@ -190,30 +198,10 @@ let demoBootstrap: BootstrapState = {
         modelFlag: "-m",
         effortFlag: null,
         effortStyle: "model_hash",
-        supportedEfforts: ["low", "medium", "high", "xhigh", "max"],
-        roleArgs: { plan: [], review: [], implement: ["--auto"] },
-        maxConcurrency: 1,
-        cooldownSec: 3,
-        timeoutSec: 0,
-        enabled: true,
-        builtin: true,
-      },
-      {
-        id: "gemini",
-        displayName: "Gemini CLI",
-        description: "Google Gemini 官方无头 CLI，支持 -m 指定模型，适合独立交叉复核",
-        command: ["gemini", "--skip-trust", "-o", "text"],
-        mode: "stdin_with_arg",
-        promptFlag: null,
-        stdinPromptFlag: "-p",
-        stdinPromptText: "请严格按照标准输入（stdin）中的任务包执行。",
-        modelFlag: "-m",
-        effortFlag: null,
-        effortStyle: "none",
-        supportedEfforts: [],
-        roleArgs: { plan: ["--approval-mode", "plan"], review: ["--approval-mode", "plan"], implement: ["--approval-mode", "auto_edit"] },
-        maxConcurrency: 1,
-        cooldownSec: 3,
+        supportedEfforts: ["low", "medium", "high", "xhigh"],
+        roleArgs: { plan: ["--agent", "plan"], review: ["--agent", "plan"], implement: ["--agent", "build", "--auto"] },
+        maxConcurrency: 4,
+        cooldownSec: 2,
         timeoutSec: 0,
         enabled: true,
         builtin: true,
@@ -232,8 +220,8 @@ let demoBootstrap: BootstrapState = {
         effortStyle: "none",
         supportedEfforts: ["low", "medium", "high"],
         roleArgs: { plan: ["--sandbox", "read-only"], review: ["--sandbox", "read-only"], implement: [] },
-        maxConcurrency: 1,
-        cooldownSec: 5,
+        maxConcurrency: 2,
+        cooldownSec: 3,
         timeoutSec: 0,
         enabled: true,
         builtin: true,
@@ -252,8 +240,8 @@ let demoBootstrap: BootstrapState = {
         effortStyle: "none",
         supportedEfforts: [],
         roleArgs: { plan: ["--permission-mode", "plan"], review: ["--permission-mode", "plan"], implement: [] },
-        maxConcurrency: 1,
-        cooldownSec: 4,
+        maxConcurrency: 2,
+        cooldownSec: 3,
         timeoutSec: 0,
         enabled: true,
         builtin: true,
@@ -264,7 +252,7 @@ let demoBootstrap: BootstrapState = {
     {
       id: "agy",
       displayName: "Antigravity (agy)",
-      description: "Google Antigravity 官方 CLI，支持 --model 与 --effort 独立选型",
+      description: "Google Antigravity 官方 CLI，模型 ID 已内置思考强度（如 -high/-xhigh）",
       available: true,
       resolvedPath: "/usr/local/bin/agy",
       enabled: true,
@@ -272,7 +260,7 @@ let demoBootstrap: BootstrapState = {
       mode: "arg",
       command: ["agy", "--output-format", "text"],
       supportsModel: true,
-      supportedEfforts: ["low", "medium", "high", "xhigh", "max"],
+      supportedEfforts: [],
       timeoutSec: 0,
       circuitBreakerTripped: false,
       circuitBreakerReason: null,
@@ -281,32 +269,15 @@ let demoBootstrap: BootstrapState = {
     {
       id: "opencode",
       displayName: "OpenCode CLI",
-      description: "OpenCode 无头模式（--archived 不污染会话列表），支持模型与推理强度",
+      description: "OpenCode 独立沙箱模式（--standalone 可随时急停，默认屏蔽桌面插件防锁死）",
       available: true,
       resolvedPath: "/usr/local/bin/opencode",
       enabled: true,
       builtin: true,
       mode: "arg",
-      command: ["opencode", "run", "--archived", "--format", "default"],
+      command: ["opencode", "--standalone", "run", "--archived", "--format", "default"],
       supportsModel: true,
-      supportedEfforts: ["low", "medium", "high", "xhigh", "max"],
-      timeoutSec: 0,
-      circuitBreakerTripped: false,
-      circuitBreakerReason: null,
-      circuitBreakerTrippedAt: null,
-    },
-    {
-      id: "gemini",
-      displayName: "Gemini CLI",
-      description: "Google Gemini 官方无头 CLI，支持 -m 指定模型，适合独立交叉复核",
-      available: true,
-      resolvedPath: "/usr/local/bin/gemini",
-      enabled: true,
-      builtin: true,
-      mode: "stdin_with_arg",
-      command: ["gemini", "--skip-trust", "-o", "text"],
-      supportsModel: true,
-      supportedEfforts: [],
+      supportedEfforts: ["low", "medium", "high", "xhigh"],
       timeoutSec: 0,
       circuitBreakerTripped: false,
       circuitBreakerReason: null,
@@ -316,8 +287,8 @@ let demoBootstrap: BootstrapState = {
       id: "codex",
       displayName: "Codex CLI",
       description: "OpenAI Codex 官方 CLI（codex exec）",
-      available: false,
-      resolvedPath: null,
+      available: true,
+      resolvedPath: "/usr/local/bin/codex",
       enabled: true,
       builtin: true,
       mode: "stdin",
@@ -548,7 +519,10 @@ export async function updatePreferences(
   roles: RoleAssignment,
   workflowMode: WorkflowMode,
   theme: ThemeMode,
-  autoSnapshotBeforeRun?: boolean
+  autoSnapshotBeforeRun?: boolean,
+  experienceMode?: ExperienceMode,
+  autoRetryTransient?: boolean,
+  opencodeIsolatePlugins?: boolean
 ): Promise<BootstrapState> {
   if (!isTauriRuntime()) {
     demoBootstrap.settings.roles = roles;
@@ -557,6 +531,15 @@ export async function updatePreferences(
     if (typeof autoSnapshotBeforeRun === "boolean") {
       demoBootstrap.settings.autoSnapshotBeforeRun = autoSnapshotBeforeRun;
     }
+    if (experienceMode) {
+      demoBootstrap.settings.experienceMode = experienceMode;
+    }
+    if (typeof autoRetryTransient === "boolean") {
+      demoBootstrap.settings.autoRetryTransient = autoRetryTransient;
+    }
+    if (typeof opencodeIsolatePlugins === "boolean") {
+      demoBootstrap.settings.opencodeIsolatePlugins = opencodeIsolatePlugins;
+    }
     return structuredClone(demoBootstrap);
   }
   return tauriInvoke<BootstrapState>("update_preferences", {
@@ -564,6 +547,9 @@ export async function updatePreferences(
     workflowMode,
     theme,
     autoSnapshotBeforeRun: autoSnapshotBeforeRun ?? null,
+    experienceMode: experienceMode ?? null,
+    autoRetryTransient: autoRetryTransient ?? null,
+    opencodeIsolatePlugins: opencodeIsolatePlugins ?? null,
   });
 }
 
@@ -653,11 +639,12 @@ export async function runSwarm(params: {
   if (!isTauriRuntime()) {
     const count = Math.max(2, Math.min(4, params.laneCount));
     const swarmId = `swarm-demo-${Date.now()}`;
+    const builderId = demoBootstrap.settings.roles.builder.providerId || "opencode";
     const laneMeta = [
-      { id: 1, title: "主力攻坚 · 核心落地", provider: "opencode", summary: "已完成核心代码逻辑修改与路径边界校验落地。" },
-      { id: 2, title: "边界加固 · 质量校验", provider: "agy", summary: "已补充异常边界与空入参保护用例，全部通过。" },
-      { id: 3, title: "体验与文档 · 成果整理", provider: "gemini", summary: "已同步润色发布说明文档，精简晦涩术语。" },
-      { id: 4, title: "独立审计 · 风险扫描", provider: "agy", summary: "已扫描改动范围，未发现凭证泄露或越界风险。" },
+      { id: 1, title: "子任务 #1 · 核心逻辑与数据层实现", provider: builderId, summary: "已完成核心代码逻辑修改与路径边界校验落地。" },
+      { id: 2, title: "子任务 #2 · 交互界面与集成适配", provider: builderId, summary: "已完成前端调用与交互状态适配，零编译报错。" },
+      { id: 3, title: "子任务 #3 · 单元测试与边界校验", provider: builderId, summary: "已补充异常边界与空入参保护用例，全部通过。" },
+      { id: 4, title: "子任务 #4 · 配置清理与使用文档", provider: builderId, summary: "已同步更新配置与 How To Use 使用说明。" },
     ].slice(0, count);
 
     const emit = (ev: SwarmStreamEvent) => demoSwarmListener?.(ev);
@@ -1019,6 +1006,14 @@ export async function runWorker(params: {
   if (!isTauriRuntime()) {
     await new Promise((r) => setTimeout(r, 380));
     const isPlan = params.role === "plan";
+    const latestGoal = (
+      params.instruction.includes("用户最新输入：")
+        ? params.instruction.split("用户最新输入：").pop() || params.instruction
+        : params.instruction
+    )
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 42);
     return {
       ok: true,
       cancelled: false,
@@ -1045,7 +1040,11 @@ export async function runWorker(params: {
       estimatedTokens: 910,
       error: null,
       circuitBreakerTripped: false,
-      outputPreview: "",
+      transientDisconnect: false,
+      mountedSkills: ["tauri-dark-theme"],
+      outputPreview: isPlan
+        ? `## 方案要点\n- 围绕 **「${latestGoal}」** 拆解模块边界与核心改动\n- 保持项目根目录 \`.gitignore\` 零污染，所有运行状态收敛至本地\n\n## 风险与取舍\n- 优先通过单元测试与类型检查验证再交付\n- 支持在底部对话框继续追问微调，或点「直接编辑计划」手动修改`
+        : `已完成改动并通过基础校验。\n\n### 主要变动\n- 更新 \`src/validator.ts\` 增加路径穿越拦截\n- 同步更新 \`docs/release-plan.md\``,
       planProposal: isPlan
         ? {
             expectedOutcomes: [
@@ -1109,7 +1108,10 @@ export async function runCrossReview(params: {
         estimatedTokens: 980,
         error: null,
         circuitBreakerTripped: false,
-        outputPreview: "",
+        transientDisconnect: false,
+        mountedSkills: [],
+        outputPreview:
+          "## Blockers\n- `src/validator.ts` 尚未拦截目录穿越片段 `..`，建议按路径分段严格校验\n\n## Suggestions\n- `docs/release-plan.md` 可补充一节给新手的版本保护说明\n\n## Verified\n- 严格符合 **D-001** 合规约束，未触碰任何凭证文件",
         planProposal: null,
       },
       baseRef: "HEAD",
@@ -1129,7 +1131,8 @@ export async function runCrossReview(params: {
           text: "严格符合 D-001 合规约束，未触碰任何凭证文件",
         },
       ],
-      reportMarkdown: "",
+      reportMarkdown:
+        "## Blockers\n- `src/validator.ts` 尚未拦截目录穿越片段 `..`，建议按路径分段严格校验\n\n## Suggestions\n- `docs/release-plan.md` 可补充一节给新手的版本保护说明\n\n## Verified\n- 严格符合 **D-001** 合规约束，未触碰任何凭证文件",
     };
   }
   return tauriInvoke<CrossReviewResult>("run_cross_review", {
@@ -1139,5 +1142,369 @@ export async function runCrossReview(params: {
     effort: params.effort ?? "",
     baseRef: params.baseRef ?? "HEAD",
     extraInstruction: params.extraInstruction ?? "",
+  });
+}
+
+// ---------------- v0.2.0 对话会话、跨 Agent 记忆中心与统一 Skills 中心 ----------------
+
+let demoSessions: ChatSession[] = [
+  {
+    id: "sess-demo-1",
+    title: "为配置向导增加路径校验并更新发布说明",
+    projectDir: DEMO_PROJECT_DIR,
+    createdAt: "2026-12-30 14:20",
+    updatedAt: "2026-12-30 15:40",
+    activeStage: "plan",
+    pinned: true,
+    messages: [
+      {
+        id: "m-1",
+        role: "user",
+        stage: "plan",
+        content: "帮我检查 `src/validator.ts` 的路径穿越边界，并同步更新 `docs/release-plan.md` 发布说明。",
+        provider: "",
+        modelUsed: "",
+        durationSec: 0,
+        ok: true,
+        transientDisconnect: false,
+        changedFiles: [],
+        mountedSkills: [],
+        planProposal: null,
+        howToUse: "",
+        runLogPath: "",
+        timestamp: "14:20",
+      },
+      {
+        id: "m-2",
+        role: "planner",
+        stage: "plan",
+        content:
+          "## 方案要点\n- 在 `src/validator.ts` 中拆分路径段并显式拒绝 `..` 与盘符越界\n- 同步更新 `docs/release-plan.md` 中的**三权分立执行边界**表格\n\n## 风险与取舍\n- 保持向后兼容，不改动现有登录鉴权模块\n- 已自动挂载跨端记忆与相关 Skill，确认后可点下方按钮直接交给执行人",
+        provider: "agy",
+        modelUsed: "gemini-4-neon-high",
+        durationSec: 3.2,
+        ok: true,
+        transientDisconnect: false,
+        changedFiles: [],
+        mountedSkills: ["lean-project-bootstrap"],
+        planProposal: {
+          expectedOutcomes: [
+            "在 src/validator.ts 拦截路径穿越并返回明确中文错误",
+            "docs/release-plan.md 同步最新架构说明",
+          ],
+          suggestions: ["执行完成后跑一遍 npm test 覆盖边界路径"],
+          scopeSummary: "仅改动 src/validator.ts 与 docs/release-plan.md",
+          taskMarkdown:
+            "# Current Task\n- **Goal**: 完善路径穿越校验并更新发布说明\n- **Scope (In)**: `src/validator.ts`, `docs/release-plan.md`\n- **Scope (Out)**: 不改动登录鉴权逻辑",
+        },
+        howToUse: "",
+        runLogPath: "",
+        timestamp: "14:21",
+      },
+    ],
+  },
+  {
+    id: "sess-demo-2",
+    title: "排查 Linux 暗色模式与模型探测问题",
+    projectDir: DEMO_PROJECT_DIR,
+    createdAt: "2026-12-29 21:10",
+    updatedAt: "2026-12-29 21:35",
+    activeStage: "build",
+    pinned: false,
+    messages: [],
+  },
+];
+
+let demoMemoryHub: MemoryHubState = {
+  totalMessages: 418,
+  lastSyncedAt: "2026-12-30 23:40:12",
+  lastCompactedAt: "2026-12-30 22:15",
+  stats: [
+    { source: "antigravity", label: "Antigravity (agy)", sessionsCount: 18, messagesCount: 214, lastSyncedAt: "2026-12-30 23:40", detectedRoots: [] },
+    { source: "opencode", label: "OpenCode", sessionsCount: 9, messagesCount: 92, lastSyncedAt: "2026-12-30 23:40", detectedRoots: [] },
+    { source: "claude_code", label: "Claude Code", sessionsCount: 6, messagesCount: 64, lastSyncedAt: "2026-12-30 23:40", detectedRoots: [] },
+    { source: "codex", label: "Codex CLI", sessionsCount: 4, messagesCount: 31, lastSyncedAt: "2026-12-30 23:40", detectedRoots: [] },
+    { source: "vidar", label: "Vidar 本地会话", sessionsCount: 3, messagesCount: 17, lastSyncedAt: "2026-12-30 23:40", detectedRoots: [] },
+  ],
+  userProfileMd:
+    "# 个人画像与偏好（USER_PROFILE）\n\n- **技术栈**：Rust / Tauri 2 / TypeScript / React / Arch Linux & Windows 双环境\n- **沟通偏好**：结论先行、直接给可执行方案与验证命令，拒绝冗余客套\n- **工程红线**：绝不篡改项目根目录 `.gitignore`，只做纯本地无凭证调度",
+  projectMemoryMd:
+    "# 项目记忆：product-launch-kit（PROJECT_MEMORY）\n\n- **架构共识**：所有 Agent 共享 SQLite FTS5 + CJK Bigram 记忆检索，按需懒加载 Skills\n- **验证命令**：`npm run typecheck && npm test`、`cargo test`",
+  digests: [
+    {
+      bucket: "2026-12-30 · vidar",
+      totalMessages: 26,
+      sources: ["antigravity", "opencode", "vidar"],
+      highlights: [
+        "[antigravity] 解决 Linux 下 agy models 多空格对齐解析与暗色模式下拉框白底白字",
+        "[opencode] 增加瞬时网络断流识别（No response.create frame）与一键断点续跑",
+      ],
+    },
+    {
+      bucket: "2026-12-29 · sym-orchestrator",
+      totalMessages: 14,
+      sources: ["claude_code", "codex"],
+      highlights: [
+        "[claude_code] 确定零代理、零 Token 接触的 BYO-CLI 调度安全边界",
+      ],
+    },
+  ],
+};
+
+let demoSkillsHub: SkillsHubState = {
+  agentTargets: [
+    { agentId: "universal", label: "通用标准库 (~/.agents/skills)", skillsDir: "~/.agents/skills", available: true },
+    { agentId: "agy", label: "Antigravity (~/.gemini/antigravity/skills)", skillsDir: "~/.gemini/antigravity/skills", available: true },
+    { agentId: "claude", label: "Claude Code (~/.claude/skills)", skillsDir: "~/.claude/skills", available: true },
+    { agentId: "codex", label: "Codex CLI (~/.codex/skills)", skillsDir: "~/.codex/skills", available: true },
+    { agentId: "opencode", label: "OpenCode (~/.config/opencode/skills)", skillsDir: "~/.config/opencode/skills", available: true },
+  ],
+  skills: [
+    {
+      id: "global:universal:tauri-dark-theme",
+      slug: "tauri-dark-theme",
+      name: "tauri-dark-theme",
+      description: "修复 Linux WebKitGTK 与 Windows WebView2 暗色模式原生下拉框对比度与系统主题同步规范。",
+      sourceAgent: "universal",
+      scope: "global",
+      path: "~/.agents/skills/tauri-dark-theme/SKILL.md",
+      content: "---\nname: tauri-dark-theme\ndescription: \"修复暗色模式原生控件对比度规范\"\n---\n\n# 暗色模式规范\n1. 在 `[data-theme=\"dark\"]` 中必须声明 `color-scheme: dark`。\n2. 所有 `<select>` 与 `<option>` 显式指定 `--bg-surface` 与 `--ink-primary`。\n3. 主题支持 `system / light / dark` 三态并持久化。",
+      syncedTargets: ["universal", "agy", "opencode"],
+    },
+    {
+      id: "project:project:lean-project-bootstrap",
+      slug: "lean-project-bootstrap",
+      name: "lean-project-bootstrap",
+      description: "保持根目录 AGENTS.md 精简在 50 行以内，把领域 SOP 下沉为按需加载的 SKILL.md。",
+      sourceAgent: "project",
+      scope: "project",
+      path: ".agents/skills/lean-project-bootstrap/SKILL.md",
+      content: "---\nname: lean-project-bootstrap\ndescription: \"精简 AGENTS.md 与模块化 Skills 规范\"\n---\n\n# 渐进式工程架构\n- 根目录仅写目录边界、验证命令、路由与安全红线。\n- 详细流程拆分为独立 Skill 按需匹配。",
+      syncedTargets: ["project", "agy", "claude"],
+    },
+  ],
+};
+
+export async function listChatSessions(projectDir: string): Promise<ChatSession[]> {
+  if (!isTauriRuntime()) {
+    return structuredClone(demoSessions);
+  }
+  return tauriInvoke<ChatSession[]>("list_chat_sessions", { projectDir });
+}
+
+export async function saveChatSession(session: ChatSession): Promise<ChatSession[]> {
+  if (!isTauriRuntime()) {
+    demoSessions = [session, ...demoSessions.filter((s) => s.id !== session.id)];
+    return structuredClone(demoSessions);
+  }
+  return tauriInvoke<ChatSession[]>("save_chat_session", { session });
+}
+
+export async function deleteChatSession(
+  projectDir: string,
+  sessionId: string
+): Promise<ChatSession[]> {
+  if (!isTauriRuntime()) {
+    demoSessions = demoSessions.filter((s) => s.id !== sessionId);
+    return structuredClone(demoSessions);
+  }
+  return tauriInvoke<ChatSession[]>("delete_chat_session", { projectDir, sessionId });
+}
+
+export async function toggleChatSessionPin(
+  projectDir: string,
+  sessionId: string
+): Promise<ChatSession[]> {
+  if (!isTauriRuntime()) {
+    demoSessions = demoSessions
+      .map((s) => (s.id === sessionId ? { ...s, pinned: !s.pinned } : s))
+      .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt.localeCompare(a.updatedAt));
+    return structuredClone(demoSessions);
+  }
+  return tauriInvoke<ChatSession[]>("toggle_chat_session_pin", { projectDir, sessionId });
+}
+
+export async function syncCrossMemory(projectDir?: string): Promise<MemoryHubState> {
+  if (!isTauriRuntime()) {
+    demoMemoryHub = {
+      ...demoMemoryHub,
+      lastSyncedAt: new Date().toLocaleTimeString("zh-CN", { hour12: false }),
+    };
+    return structuredClone(demoMemoryHub);
+  }
+  return tauriInvoke<MemoryHubState>("sync_cross_memory", { projectDir: projectDir ?? null });
+}
+
+export async function getMemoryHubState(projectDir?: string): Promise<MemoryHubState> {
+  if (!isTauriRuntime()) return structuredClone(demoMemoryHub);
+  return tauriInvoke<MemoryHubState>("get_memory_hub_state", { projectDir: projectDir ?? null });
+}
+
+export async function searchCrossMemory(
+  query: string,
+  source?: string
+): Promise<CrossAgentMemoryHit[]> {
+  if (!isTauriRuntime()) {
+    const q = query.trim().toLowerCase();
+    if (!q) return [];
+    return [
+      {
+        id: 1,
+        source: "antigravity",
+        projectName: "vidar",
+        sessionId: "0b96b4a0",
+        role: "assistant",
+        content: "Linux 终端下 agy models 使用多空格列对齐，支持 \\t 与 2+ 空格双解析后即可完整识别模型列表。",
+        timestamp: "2026-12-30 23:20",
+        score: -3.2,
+      },
+      {
+        id: 2,
+        source: "opencode",
+        projectName: "3d-terraria",
+        sessionId: "oc-8812",
+        role: "user",
+        content: "OpenCode 遇到 No response.create frame 瞬时断流时，希望提供一键断点续跑按钮。",
+        timestamp: "2026-12-30 20:52",
+        score: -2.1,
+      },
+    ].filter((h) => !source || source === "all" || h.source === source);
+  }
+  return tauriInvoke<CrossAgentMemoryHit[]>("search_cross_memory", {
+    query,
+    source: source ?? null,
+    limit: 15,
+  });
+}
+
+export async function saveUserProfileMd(content: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    demoMemoryHub.userProfileMd = content;
+    return;
+  }
+  return tauriInvoke<void>("save_user_profile_md", { content });
+}
+
+export async function saveProjectMemoryMd(projectDir: string, content: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    demoMemoryHub.projectMemoryMd = content;
+    return;
+  }
+  return tauriInvoke<void>("save_project_memory_md", { projectDir, content });
+}
+
+export async function compactCrossMemory(params: {
+  projectDir?: string;
+  providerId?: string;
+  model?: string;
+  useLlm: boolean;
+}): Promise<CompactionResult> {
+  if (!isTauriRuntime()) {
+    await new Promise((r) => setTimeout(r, 320));
+    demoMemoryHub.lastCompactedAt = "刚刚";
+    return {
+      ok: true,
+      provider: params.useLlm ? params.providerId || "agy" : "deterministic",
+      usedLlm: params.useLlm,
+      sourceMessagesCount: 42,
+      userProfileMd: demoMemoryHub.userProfileMd,
+      projectMemoryMd: demoMemoryHub.projectMemoryMd,
+      summary: params.useLlm
+        ? "已通过脱敏 LLM 蒸馏压缩最近 42 条跨端对话，并更新 USER_PROFILE 与 PROJECT_MEMORY。"
+        : "已通过零 Token 确定性压缩整理最近 42 条跨端记录。",
+    };
+  }
+  return tauriInvoke<CompactionResult>("compact_cross_memory", {
+    projectDir: params.projectDir ?? null,
+    providerId: params.providerId ?? null,
+    model: params.model ?? null,
+    useLlm: params.useLlm,
+  });
+}
+
+export async function getSkillsHub(projectDir?: string): Promise<SkillsHubState> {
+  if (!isTauriRuntime()) return structuredClone(demoSkillsHub);
+  return tauriInvoke<SkillsHubState>("get_skills_hub", { projectDir: projectDir ?? null });
+}
+
+export async function syncSkillToTarget(
+  skillPath: string,
+  slug: string,
+  targetAgent: string
+): Promise<SkillSyncResult> {
+  if (!isTauriRuntime()) {
+    const sk = demoSkillsHub.skills.find((s) => s.slug === slug);
+    if (sk && !sk.syncedTargets.includes(targetAgent)) {
+      sk.syncedTargets.push(targetAgent);
+    }
+    return {
+      skillSlug: slug,
+      targetAgent,
+      method: "symlink",
+      targetPath: `~/.${targetAgent}/skills/${slug}`,
+      ok: true,
+      message: `已通过符号链接同步至 ${targetAgent}（修改源 Skill 即全端生效）。`,
+    };
+  }
+  return tauriInvoke<SkillSyncResult>("sync_skill_to_target", {
+    skillPath,
+    slug,
+    targetAgent,
+  });
+}
+
+export async function saveSkillItem(params: {
+  slug: string;
+  name: string;
+  description: string;
+  body: string;
+  scope: "global" | "project";
+  projectDir?: string;
+  syncTargets: string[];
+}): Promise<[SkillEntry, SkillSyncResult[]]> {
+  if (!isTauriRuntime()) {
+    const entry: SkillEntry = {
+      id: `${params.scope}:universal:${params.slug}`,
+      slug: params.slug,
+      name: params.name || params.slug,
+      description: params.description,
+      sourceAgent: params.scope === "project" ? "project" : "universal",
+      scope: params.scope,
+      path: `~/.agents/skills/${params.slug}/SKILL.md`,
+      content: params.body,
+      syncedTargets: ["universal", ...params.syncTargets],
+    };
+    demoSkillsHub.skills = [entry, ...demoSkillsHub.skills.filter((s) => s.slug !== entry.slug)];
+    return [entry, []];
+  }
+  return tauriInvoke<[SkillEntry, SkillSyncResult[]]>("save_skill_item", {
+    slug: params.slug,
+    name: params.name,
+    description: params.description,
+    body: params.body,
+    scope: params.scope,
+    projectDir: params.projectDir ?? null,
+    syncTargets: params.syncTargets,
+  });
+}
+
+export async function distillSkillDraft(
+  title: string,
+  messages: ChatMessage[],
+  changedFiles: string[]
+): Promise<SkillDraftResult> {
+  if (!isTauriRuntime()) {
+    return {
+      slug: "path-validation-playbook",
+      name: title || "路径校验与发布规范",
+      description: "沉淀自当前 Vidar 实战会话的可复用流程与避坑清单。",
+      content: `---\nname: path-validation-playbook\ndescription: "沉淀自当前实战会话的可复用流程"\n---\n\n# ${title || "路径校验与发布规范"}\n\n## 关键要点\n- 对外部路径按段校验，拦截 \`..\` 目录穿越\n- 交付前运行类型检查与单元测试验证\n`,
+      usedLlm: false,
+    };
+  }
+  return tauriInvoke<SkillDraftResult>("distill_skill_draft", {
+    title,
+    messages,
+    changedFiles,
   });
 }

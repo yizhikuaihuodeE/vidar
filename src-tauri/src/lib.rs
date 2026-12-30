@@ -8,6 +8,8 @@ pub mod memory;
 pub mod models;
 pub mod planner_memory;
 pub mod runner;
+pub mod session_ingest;
+pub mod skills_hub;
 pub mod workspace;
 
 use commands::AppState;
@@ -15,6 +17,7 @@ use config::{default_state_dir, load_settings};
 use guardrails::GuardrailManager;
 use memory::MemoryStore;
 use planner_memory::PlannerMemoryStore;
+use session_ingest::CrossMemoryHub;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -26,6 +29,16 @@ pub fn run() {
     let memory = MemoryStore::new(state_dir.join("memory.db"))
         .expect("failed to initialize Vidar SQLite FTS5 memory database");
     let planner_memory = PlannerMemoryStore::new(&state_dir);
+    let cross_memory = CrossMemoryHub::new(state_dir.clone())
+        .expect("failed to initialize Vidar Cross-Agent Memory Hub");
+
+    // 启动时在后台非阻塞静默增量同步本机 Antigravity / OpenCode / Claude / Codex 历史，开箱即有跨端记忆
+    {
+        let bg_hub = cross_memory.clone();
+        std::thread::spawn(move || {
+            let _ = bg_hub.sync_all_sources();
+        });
+    }
 
     let app_state = AppState {
         state_dir,
@@ -33,6 +46,7 @@ pub fn run() {
         guardrails,
         memory,
         planner_memory,
+        cross_memory,
         active_cancel: Mutex::new(None),
         models_cache: Mutex::new(HashMap::new()),
     };
@@ -70,6 +84,20 @@ pub fn run() {
             commands::run_worker,
             commands::run_cross_review,
             commands::run_swarm,
+            commands::list_chat_sessions,
+            commands::save_chat_session,
+            commands::delete_chat_session,
+            commands::toggle_chat_session_pin,
+            commands::sync_cross_memory,
+            commands::get_memory_hub_state,
+            commands::search_cross_memory,
+            commands::save_user_profile_md,
+            commands::save_project_memory_md,
+            commands::compact_cross_memory,
+            commands::get_skills_hub,
+            commands::sync_skill_to_target,
+            commands::save_skill_item,
+            commands::distill_skill_draft,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Vidar application");

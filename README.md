@@ -1,35 +1,32 @@
 # Vidar 静默工作台
 
-> **轻量级本地多 Agent 三权分立协作桌面端（Tauri 2 + Rust）**
-> 选好项目文件夹，自由为 **策划师 / 执行人 / 检查者** 指定本机官方 CLI、模型与推理强度；既可单兵精准施工，也可一键 **`Swarm It!`** 多子代理并发冲锋。所有改动与项目历程都沉淀在本地目录，告别臃肿聊天记录与上下文降智。
+> **轻量级本地多 Agent 统一大脑与透明协作桌面端（Tauri 2 + Rust）**
+> 打破 `Antigravity (agy)`、`OpenCode`、`Claude Code`、`Codex CLI` 之间的孤岛壁垒——共享同一套跨端历史记忆、分层压缩画像与统一 Skills 技能库；在透明对话流中自由调度 **计划 / 执行 / 检查** 三权角色与 **`Swarm It!`** 并发蜂群。
 
 ---
 
-## 核心特性
+## 核心特性（v0.2.0）
 
-### 1. 三权分立 + 自选模型与推理强度（按成本自由搭配）
-- **独立角色分工**：
-  - **策划师（Planner）**：聚焦产品与使用视角，直接向你反馈**「预期效果 + 策划建议 + 涉及范围」**（底层任务书静默同步给执行人，不打扰视线）。
-  - **执行人（Builder）**：在选定项目目录内落地代码或文档改动，交付时居中呈现**「做了什么 + 怎么使用 + 改动文件」**成果汇报卡。
-  - **检查者（Reviewer）**：只读审阅改动，输出红/黄/绿三级审查卡片，任意阻塞项一键转入下一轮干净修改单。
-- **异步模型与推理档位自选**：支持实时异步探测并缓存本机 `agy`、`opencode`、`gemini` 可用模型，支持 `agy --model/--effort` 与 `opencode -m provider/model#variant` 精细调档，自由兼顾旗舰质量与性价比成本。
+### 1. 打破壁垒：跨 Agent 记忆库与分层历史压缩（Palimpsest + Hermes 架构）
+- **多端只读增量采集**：原生纯 Rust 只读扫描本机 `Antigravity`（`transcript.jsonl`）、`OpenCode`（只读 `opencode.db` SQLite）、`Claude Code`、`Codex CLI` 与 `Vidar` 历史会话（启动自动后台同步、零 PostgreSQL / 零 Python 依赖、绝不篡改原文件、绝不接触 OAuth 凭证）；内置真人口径去噪（自动剔除 `isMeta`、子代理 sidechain 与工具回显，严防历史 Prompt Injection）。
+- **SQLite FTS5 + CJK Bigram 毫秒检索（L0）**：内置中英文混合双字索引，`< 15ms` 毫秒级跨端召回过往方案与排错经验，零大模型 Token 消耗。
+- **双轨历史压缩（L1 / L2）**：支持**零 Token 确定性时间线摘要（L1）**与**按需脱敏 LLM 蒸馏（L2）**，沉淀出透明可随时编辑的 **`USER_PROFILE.md`**（个人技术栈与沟通习惯）与 **`PROJECT_MEMORY.md`**（项目共识与踩坑录），所有 Agent 共享生效。
 
-### 2. `Swarm It!` 多子代理并发蜂群模式
-- 一键发动 **2–4 路子代理并发施工**（核心落地、边界加固、成果整理、独立审计），优先自动分散调度本机多个已就绪官方 CLI，提速的同时天然避开单账号高频风控；
-- 内置暗炭炽焰多通道实时进度面板与**「全部急停」**进程树清理按钮；默认不设强制超时，安心等待大任务完成。
+### 2. 统一 Skills 中心 + Hermes 式自进化闭环
+- **全端汇聚与一键打通**：自动发现 `~/.agents/skills/`、`~/.gemini/antigravity/skills/`、`~/.claude/skills/`、`~/.codex/skills/`、`~/.config/opencode/skills/` 与项目 `.agents/skills/`，一键跨 Agent 同步（Unix/macOS 优先符号链接，Windows 自动降级受管复制）。
+- **Router 按需懒加载**：派发任务前仅匹配最相关的 Top 1–2 条 Skill 注入上下文，不膨胀系统提示词、保护 Prompt Cache。
+- **任务后一键「沉淀为 Skill」**：复杂排错或交付完成后，直接将实战经验提炼为标准 `SKILL.md` 草稿，审阅保存后全端 Agent 即刻复用。
 
-### 3. 策划师独立记忆库 + 项目持久化任务历程
-- **策划师专属长期记忆**：自动维护非敏感的**本机环境画像**（OS/架构、Python/Node/Rust/Git 与就绪 CLI）、用户自定义长期偏好备忘，以及跨项目 SQLite FTS5 经验检索——仅注入给策划师，执行人始终保持专注隔离。
-- **项目级持久化历程（`.agent/history.json`）**：永久记录本项目的每次策划、执行、蜂群交付与验收结项；随时**「回看成果」**翻旧成品，或一键**「继续优化」**开启全新干净轮次（既不断档，又不带入历史报错降智）；支持星标置顶与删除无用试验记录。
+### 3. 告别黑盒：透明对话式三权工作台
+- **极简布局**：左侧项目/历史会话/记忆/Skills 导航 + 主区顶部 **`计划 | 执行 | 检查`** 三权切页 + 中部实时流式对话流（全站统一 Markdown 渲染 + ANSI/CR 终端控制符清洗，告别日志框花屏） + 底部常驻对话框（发送即清空、支持多轮追问与**直接内联编辑 `TASK.md` 计划**）。
+- **开发者模式 / 省心白话模式双轨切换**：开发者模式直给技术方案与实时工具流；省心模式突出预期效果、策划建议与大白话「怎么使用（How To Use）」指引。
+- **`Swarm It!` 先拆任务再并发施工**：严格遵循 `1 计划 → 2 执行 → 3 检查` 顺序；执行阶段可一键将 `TASK.md` 拆分为 2–4 个低冲突独立子任务，调用你选定的执行人 CLI（如 3 个独立 `opencode --standalone` 进程）真并发干活，配实时进度面板与进程树连根急停按钮（默认不设强制超时）。
+- **瞬时断流恢复与大项目友好**：识别上游瞬时网络断流（如 `No response.create frame`）并提供**一键断点续跑**（可选开启最多 2 次受控退避重试，绝不触碰风控熔断）；Diff 面板对上千个未跟踪文件按目录自动分组折叠；支持 `跟随系统 / 浅色 / 深色` 三态持久化主题。
 
-### 4. 为非技术用户设计的友好体验
-- **一键开启本地版本保护**：遇到普通非 Git 文件夹时，用通俗语言引导并一键初始化本地版本保护，立刻解锁改动对比与按需手动快照回滚（默认关闭自动快照刷屏）。
-- **默认简洁不臃肿**：参考文件默认折叠且自动提取中文标题说明；按需弹出**「改动对比 / 文档预览」**窗口，主界面保持 Apple / Notion 风格的通透浅色纸感（支持一键切换深色模式）。
-
-### 5. 100% BYO-CLI 合规与防风控红线
-- 仅通过本地子进程调用**未修改的官方 CLI**（原生支持 `agy`、`opencode --archived`、`gemini`、`codex`、`claude`，支持界面内自由添加自定义 CLI）；
-- **零凭证接触**：绝不读取 OAuth Token，绝不构建 Raw Model Proxy 反代网关；
-- **内置运行时守卫**：单 Provider 串行锁（Tokio 异步锁 + `fs2` 跨进程文件锁）、可配置冷却间隔，命中 ToS / `403` / `429` / 认证失败时**立即持久化熔断并原样报错，绝不自动重试**。
+### 4. 零侵入本地合规（BYO-CLI）
+- **零项目污染**：仅在 `.agent/.gitignore` 内部写入 `*`，**绝不篡改用户项目根目录的 `.gitignore`**；跨端对话与项目记忆保存在本地应用数据目录。
+- **零 API Key / 零代理 / OpenCode 纯净插件隔离**：仅通过子进程调用本机官方 CLI（原生适配 `agy`、`opencode --standalone`、`codex`、`claude` 及自定义 CLI，支持 Linux/Windows 跨平台 `agy models` 解析并自动隐藏冗余推理强度）；OpenCode 默认启用独立空插件配置目录（`OPENCODE_CONFIG_DIR`）与 `--standalone`，彻底隔离桌面端计划/护盾插件并确保急停 100% 终止后台进程。
+- **运行时守卫**：同服务商串行锁、最小冷却间隔，命中 `403` / `429` / ToS 等风控词立即持久化熔断且**零自动重试**。
 
 ---
 
@@ -37,18 +34,19 @@
 
 ```text
 vidar/
-├── src/                        # React 19 + TypeScript 浅色纸感前端（支持暗色切换）
-│   ├── components/             # 顶栏、角色与模型弹窗、Swarm 竞技场、交付汇报卡、按需预览、历程/记忆抽屉
+├── src/                        # React 19 + TypeScript 透明对话式工作台前端（支持 system/light/dark）
+│   ├── components/             # 跨端记忆中心、统一 Skills 中心、角色模型弹窗、Markdown 渲染、折叠 Diff、Swarm 面板
 │   └── lib/                    # Tauri IPC 桥接与 Unified Diff 解析器
 ├── src-tauri/                  # 纯 Rust 原生后端（Tauri 2）
 │   └── src/
-│       ├── config.rs           # 本地配置、5 大官方 CLI 探测与异步模型列表拉取
-│       ├── workspace.rs        # .agent/ 懒初始化、任务历程持久化、一键本地版本保护、手动快照回滚
-│       ├── planner_memory.rs   # 策划师独立记忆库、非敏感本机画像与历史项目概览
-│       ├── context_packer.rs   # 严格白名单上下文拼装与敏感文件拦截
-│       ├── guardrails.rs       # 单 Provider 串行锁、冷却与风控立即熔断
-│       ├── runner.rs           # tokio 流式单兵与 Swarm 并发执行器（Windows 无黑框 + 进程树急停）
-│       └── memory.rs           # SQLite FTS5 跨项目去噪记忆（中英文混合检索）
+│       ├── session_ingest.rs   # 跨 Agent 只读增量采集、CJK Bigram FTS5、L1/L2 记忆压缩与会话持久化
+│       ├── skills_hub.rs       # 统一 Skills 中心、跨 Agent 软链/镜像同步、Router 懒加载与自进化沉淀
+│       ├── config.rs           # 本地配置、官方 CLI 探测与跨平台异步模型解析
+│       ├── workspace.rs        # .agent/ 自忽略初始化、一键版本保护与按需手动快照
+│       ├── context_packer.rs   # 白名单上下文拼装、双轨模式提示词与防注入历史引用隔离
+│       ├── guardrails.rs       # 串行锁、冷却与风控立即熔断
+│       ├── runner.rs           # tokio 异步流式执行器（ANSI/CR 清洗、瞬时断流识别、Swarm 并发）
+│       └── memory.rs           # 项目决策与交付 FTS5 记忆索引
 └── .github/workflows/
     └── release.yml             # 推送 v* Tag 自动构建 Windows / macOS / Linux 三端安装包
 ```
@@ -56,12 +54,6 @@ vidar/
 ---
 
 ## 本地开发与构建
-
-### 前置依赖
-- Rust（stable）+ 平台 C/C++ 编译链（Windows 需 MSVC Build Tools）
-- Node.js 20+
-
-### 常用命令
 
 ```bash
 # 安装前端依赖
@@ -75,9 +67,6 @@ npm run build
 # Rust 后端静态检查与单元测试
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path src-tauri/Cargo.toml
-
-# 启动原生桌面端开发模式
-npm run tauri dev
 
 # 构建轻量级原生桌面可执行文件（或完整安装包）
 npx tauri build --no-bundle
