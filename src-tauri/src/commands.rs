@@ -9,12 +9,13 @@ use crate::memory::MemoryStore;
 use crate::models::{
     AppSettings, BootstrapState, ChatMessage, ChatSession, CompactionResult, CrossAgentMemoryHit,
     CrossReviewResult, DecisionEntry, ExperienceMode, GitDiffInfo, HistoryRecord, MemoryHubState,
-    MemoryMatch, PlannerMemoryBundle, PlannerNote, ProviderConfig, ProviderModelOption,
-    RevisionPrepared, RoleAssignment, SkillDraftResult, SkillEntry, SkillSyncResult,
-    SkillsHubState, SnapshotRecord, StreamLogEvent, SwarmRunResult, SwarmStreamEvent,
-    WorkerRunResult, WorkflowMode, WorkspaceState,
+    MemoryMatch, PlannerMemoryBundle, PlannerNote, ProjectMapInfo, ProviderConfig,
+    ProviderModelOption, RevisionPrepared, RoleAssignment, SkillDraftResult, SkillEntry,
+    SkillSyncResult, SkillsHubState, SnapshotRecord, StreamLogEvent, SwarmRunResult,
+    SwarmStreamEvent, WorkerRunResult, WorkflowMode, WorkspaceState,
 };
 use crate::planner_memory::PlannerMemoryStore;
+use crate::project_map;
 use crate::runner::{self, LogEmitter, SwarmEmitter};
 use crate::session_ingest::CrossMemoryHub;
 use crate::skills_hub;
@@ -25,7 +26,7 @@ use crate::workspace::{
     resolve_project_dir, restore_git_snapshot, toggle_history_pin, write_state_file,
 };
 use chrono::Local;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, State};
@@ -39,6 +40,7 @@ pub struct AppState {
     pub planner_memory: PlannerMemoryStore,
     pub cross_memory: CrossMemoryHub,
     pub active_cancel: Mutex<Option<watch::Sender<bool>>>,
+    pub active_pids: Arc<Mutex<HashSet<u32>>>,
     pub models_cache: Mutex<HashMap<String, Vec<ProviderModelOption>>>,
 }
 
@@ -240,15 +242,20 @@ pub fn delete_workspace_history_record(
 
 #[tauri::command]
 pub fn cancel_active_run(state: State<'_, AppState>) -> Result<bool, String> {
-    let guard = state
-        .active_cancel
-        .lock()
-        .map_err(|_| "任务取消锁异常".to_string())?;
-    if let Some(tx) = guard.as_ref() {
-        let _ = tx.send(true);
-        return Ok(true);
+    let mut signalled = false;
+    {
+        let guard = state
+            .active_cancel
+            .lock()
+            .map_err(|_| "任务取消锁异常".to_string())?;
+        if let Some(tx) = guard.as_ref() {
+            let _ = tx.send(true);
+            signalled = true;
+        }
     }
-    Ok(false)
+    // 双保险：立即同步终止全部登记中的子进程树，绝不遗留孤儿进程
+    runner::kill_all_tracked_pids(&state.active_pids);
+    Ok(signalled)
 }
 
 #[tauri::command]
@@ -458,6 +465,20 @@ pub fn delete_planner_note(note_id: String, state: State<'_, AppState>) -> Resul
 }
 
 #[tauri::command]
+pub fn get_project_map(
+    project_dir: String,
+    force_refresh: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<ProjectMapInfo, String> {
+    let resolved = resolve_project_dir(&project_dir)?;
+    Ok(project_map::get_or_build_project_map(
+        &state.state_dir,
+        &resolved,
+        force_refresh.unwrap_or(false),
+    ))
+}
+
+#[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn run_worker(
     app: AppHandle,
@@ -469,6 +490,7 @@ pub async fn run_worker(
     instruction: String,
     context_files: Vec<String>,
     include_review: bool,
+    warm_handoff: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<WorkerRunResult, String> {
     let resolved = resolve_project_dir(&project_dir)?;
@@ -524,6 +546,9 @@ pub async fn run_worker(
         Some(skills_block)
     };
 
+    // 零 Token 自动生成/读取精简项目代码地图（彻底省去空白新对话反复 ls/find 摸索的冷启动浪费）
+    let proj_map = project_map::get_or_build_project_map(&state.state_dir, &resolved, false);
+
     let guardrails = state.guardrails.clone();
     let emitter = make_emitter(app);
     let cancel_rx = register_cancel_channel(&state);
@@ -543,11 +568,14 @@ pub async fn run_worker(
         auto_snap,
         auto_retry,
         clean_oc_dir.as_deref(),
+        Some(proj_map.markdown.as_str()),
+        warm_handoff.as_deref(),
         merged_mem_ctx.as_deref(),
         skills_opt.as_deref(),
         mounted_skills,
         &guardrails,
         &keywords,
+        Some(state.active_pids.clone()),
         Some(cancel_rx),
         Some(emitter),
     )
@@ -647,6 +675,7 @@ pub async fn run_cross_review(
         clean_oc_dir.as_deref(),
         &guardrails,
         &keywords,
+        Some(state.active_pids.clone()),
         Some(cancel_rx),
         Some(emitter),
     )
@@ -714,11 +743,14 @@ pub async fn run_swarm(
         None
     };
 
+    let proj_map = project_map::get_or_build_project_map(&state.state_dir, &resolved, false);
+
     let guardrails = state.guardrails.clone();
     let emitter = make_swarm_emitter(app);
     let cancel_rx = register_cancel_channel(&state);
 
     let res = runner::run_swarm(
+        &state.state_dir,
         &resolved,
         lane_count,
         &instruction,
@@ -727,8 +759,10 @@ pub async fn run_swarm(
         &providers,
         auto_snap,
         clean_oc_dir.as_deref(),
+        Some(proj_map.markdown.as_str()),
         &guardrails,
         &keywords,
+        Some(state.active_pids.clone()),
         cancel_rx,
         Some(emitter),
     )
@@ -897,12 +931,20 @@ pub async fn compact_cross_memory(
         .and_then(|p| resolve_project_dir(p).ok())
         .map(|p| p.to_string_lossy().to_string());
 
-    let provider_opt = if use_llm {
+    let (provider_opt, isolate_oc) = {
         let settings = state.settings.lock().map_err(|_| "配置锁异常".to_string())?;
-        let pid = provider_id
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| settings.roles.planner.provider_id.clone());
-        settings.providers.iter().find(|p| p.id == pid).cloned()
+        let prov = if use_llm {
+            let pid = provider_id
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| settings.roles.planner.provider_id.clone());
+            settings.providers.iter().find(|p| p.id == pid).cloned()
+        } else {
+            None
+        };
+        (prov, settings.opencode_isolate_plugins)
+    };
+    let clean_oc = if isolate_oc {
+        Some(ensure_opencode_clean_config_dir(&state.state_dir))
     } else {
         None
     };
@@ -913,6 +955,7 @@ pub async fn compact_cross_memory(
             proj_opt.as_deref(),
             provider_opt.as_ref(),
             model.as_deref().unwrap_or(""),
+            clean_oc.as_deref(),
         )
         .await
 }

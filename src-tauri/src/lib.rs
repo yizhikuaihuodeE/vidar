@@ -7,10 +7,12 @@ pub mod guardrails;
 pub mod memory;
 pub mod models;
 pub mod planner_memory;
+pub mod project_map;
 pub mod runner;
 pub mod session_ingest;
 pub mod skills_hub;
 pub mod workspace;
+pub mod worktree_swarm;
 
 use commands::AppState;
 use config::{default_state_dir, load_settings};
@@ -18,8 +20,9 @@ use guardrails::GuardrailManager;
 use memory::MemoryStore;
 use planner_memory::PlannerMemoryStore;
 use session_ingest::CrossMemoryHub;
-use std::collections::HashMap;
-use std::sync::Mutex;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use tauri::{Manager, RunEvent};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -48,10 +51,11 @@ pub fn run() {
         planner_memory,
         cross_memory,
         active_cancel: Mutex::new(None),
+        active_pids: Arc::new(Mutex::new(HashSet::new())),
         models_cache: Mutex::new(HashMap::new()),
     };
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(app_state)
         .invoke_handler(tauri::generate_handler![
@@ -65,6 +69,7 @@ pub fn run() {
             commands::reset_circuit_breaker,
             commands::open_workspace,
             commands::refresh_workspace,
+            commands::get_project_map,
             commands::open_project_in_explorer,
             commands::accept_delivery,
             commands::toggle_workspace_history_pin,
@@ -99,6 +104,19 @@ pub fn run() {
             commands::save_skill_item,
             commands::distill_skill_draft,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Vidar application");
+        .build(tauri::generate_context!())
+        .expect("error while building Vidar application");
+
+    // 窗口关闭或应用退出时同步清理全部运行中的子进程树，彻底杜绝后台幽灵进程
+    app.run(|app_handle, event| {
+        if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
+            let state = app_handle.state::<AppState>();
+            if let Ok(guard) = state.active_cancel.lock() {
+                if let Some(tx) = guard.as_ref() {
+                    let _ = tx.send(true);
+                }
+            }
+            runner::kill_all_tracked_pids(&state.active_pids);
+        }
+    });
 }

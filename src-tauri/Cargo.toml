@@ -1,6 +1,6 @@
 [package]
 name = "vidar"
-version = "0.2.0"
+version = "0.3.0"
 description = "Vidar 静默工作台 — 轻量级本地多 Agent 三权分立协作桌面端"
 authors = ["Vidar Contributors"]
 license = "MIT"

@@ -19,11 +19,16 @@ use crate::workspace::{
     create_git_snapshot, ensure_workspace_initialized, get_git_diff, get_git_status_files,
     save_run_log, write_handoff, write_state_file,
 };
+use crate::worktree_swarm::{
+    can_use_git_worktree, cleanup_swarm_worktrees, create_swarm_worktrees,
+    merge_lane_into_main_workspace, IsolatedLaneWorktree,
+};
 use chrono::Local;
 use regex::Regex;
+use std::collections::HashSet;
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -427,6 +432,53 @@ pub fn parse_cross_review_findings(report: &str) -> Vec<CrossReviewFinding> {
     findings
 }
 
+/// OpenCode 强制使用独立私有服务（--standalone），禁止附着桌面端共享后台服务。
+/// 否则 CLI 退出后，共享服务里派生的子代理仍会继续运行，导致急停失效与幽灵循环。
+pub fn enforce_opencode_standalone(provider_id: &str, argv: &mut Vec<String>) {
+    if provider_id != "opencode" || argv.is_empty() {
+        return;
+    }
+    if argv.iter().any(|a| a == "--standalone" || a == "--server") {
+        return;
+    }
+    argv.insert(1, "--standalone".into());
+}
+
+/// 同步强制终结指定 PID 及其全部子孙进程树（供窗口关闭退出钩子与急停双保险调用）。
+pub fn kill_pid_tree_sync(pid: u32) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+    #[cfg(unix)]
+    {
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &format!("-{pid}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+pub fn kill_all_tracked_pids(active_pids: &Arc<Mutex<HashSet<u32>>>) {
+    let pids: Vec<u32> = if let Ok(mut guard) = active_pids.lock() {
+        guard.drain().collect()
+    } else {
+        Vec::new()
+    };
+    for pid in pids {
+        kill_pid_tree_sync(pid);
+    }
+}
+
 async fn kill_child_process_tree(child: &mut tokio::process::Child) {
     #[cfg(windows)]
     if let Some(pid) = child.id() {
@@ -543,11 +595,14 @@ pub async fn dispatch_worker(
     auto_snapshot_before_run: bool,
     auto_retry_transient: bool,
     opencode_clean_config_dir: Option<&Path>,
+    project_map_context: Option<&str>,
+    warm_handoff_context: Option<&str>,
     planner_memory_context: Option<&str>,
     shared_skills_context: Option<&str>,
     mounted_skills: Vec<String>,
     guardrails: &GuardrailManager,
     circuit_breaker_keywords: &[String],
+    active_pids: Option<Arc<Mutex<HashSet<u32>>>>,
     mut cancel_rx: Option<watch::Receiver<bool>>,
     emitter: Option<LogEmitter>,
 ) -> WorkerRunResult {
@@ -633,7 +688,7 @@ pub async fn dispatch_worker(
         None
     };
 
-    emit_status("正在按白名单拼装干净任务包…");
+    emit_status("正在按白名单拼装干净任务包（附零 Token 项目地图）…");
     let packed = pack_worker_context(
         project_dir,
         role,
@@ -642,6 +697,8 @@ pub async fn dispatch_worker(
         extra_instruction,
         diff_info,
         include_review,
+        project_map_context,
+        warm_handoff_context,
         planner_memory_context,
         shared_skills_context,
         120_000,
@@ -656,7 +713,7 @@ pub async fn dispatch_worker(
             .replace('\\', "/"))
     };
 
-    let (argv, stdin_payload) = match build_cli_invocation(
+    let (mut argv, stdin_payload) = match build_cli_invocation(
         provider,
         &exec_path.to_string_lossy(),
         role,
@@ -668,6 +725,7 @@ pub async fn dispatch_worker(
         Ok(v) => v,
         Err(e) => return make_fail(e.clone(), "build command error", e, false, false),
     };
+    enforce_opencode_standalone(&provider.id, &mut argv);
 
     let mut argv_preview = argv.clone();
     if stdin_payload.is_none() && !argv_preview.is_empty() {
@@ -745,6 +803,12 @@ pub async fn dispatch_worker(
                 return make_fail(err.clone(), "spawn error", err, false, false);
             }
         };
+        let spawned_pid = child.id();
+        if let (Some(pid), Some(pid_set)) = (spawned_pid, active_pids.as_ref()) {
+            if let Ok(mut g) = pid_set.lock() {
+                g.insert(pid);
+            }
+        }
 
         if let (Some(mut child_stdin), Some(payload)) = (child.stdin.take(), stdin_payload.as_ref()) {
             let _ = child_stdin.write_all(payload.as_bytes()).await;
@@ -759,7 +823,7 @@ pub async fn dispatch_worker(
         let role_out = role.to_string();
         let emit_out = emitter.clone();
 
-        let stdout_task = tokio::spawn(async move {
+        let mut stdout_task = tokio::spawn(async move {
             let mut lines = BufReader::new(stdout_pipe).lines();
             let mut buf = String::new();
             while let Ok(Some(line)) = lines.next_line().await {
@@ -785,7 +849,7 @@ pub async fn dispatch_worker(
         let role_err = role.to_string();
         let emit_err = emitter.clone();
 
-        let stderr_task = tokio::spawn(async move {
+        let mut stderr_task = tokio::spawn(async move {
             let mut lines = BufReader::new(stderr_pipe).lines();
             let mut buf = String::new();
             while let Ok(Some(line)) = lines.next_line().await {
@@ -855,8 +919,32 @@ pub async fn dispatch_worker(
             }
         }
 
-        stdout_text = stdout_task.await.unwrap_or_default();
-        stderr_text = stderr_task.await.unwrap_or_default();
+        if let (Some(pid), Some(pid_set)) = (spawned_pid, active_pids.as_ref()) {
+            if let Ok(mut g) = pid_set.lock() {
+                g.remove(&pid);
+            }
+        }
+
+        // 急停后进程树可能已被终止，但仍有孙进程短暂持有 stdout/stderr 管道句柄；
+        // 给收尾读取设上限，避免 UI 卡在“正在停止”永远不返回。
+        let joined_readers = tokio::time::timeout(Duration::from_secs(5), async {
+            let out = (&mut stdout_task).await.unwrap_or_default();
+            let err = (&mut stderr_task).await.unwrap_or_default();
+            (out, err)
+        })
+        .await;
+        match joined_readers {
+            Ok((out, err)) => {
+                stdout_text = out;
+                stderr_text = err;
+            }
+            Err(_) => {
+                stdout_task.abort();
+                stderr_task.abort();
+                stdout_text.clear();
+                stderr_text.clear();
+            }
+        }
 
         if cancelled || timed_out || exit_code == Some(0) {
             break;
@@ -1080,6 +1168,7 @@ pub async fn run_cross_review(
     opencode_clean_config_dir: Option<&Path>,
     guardrails: &GuardrailManager,
     circuit_breaker_keywords: &[String],
+    active_pids: Option<Arc<Mutex<HashSet<u32>>>>,
     cancel_rx: Option<watch::Receiver<bool>>,
     emitter: Option<LogEmitter>,
 ) -> CrossReviewResult {
@@ -1111,9 +1200,12 @@ pub async fn run_cross_review(
         opencode_clean_config_dir,
         None,
         None,
+        None,
+        None,
         Vec::new(),
         guardrails,
         circuit_breaker_keywords,
+        active_pids,
         cancel_rx,
         emitter,
     )
@@ -1186,7 +1278,9 @@ pub fn split_swarm_subtasks(base_instruction: &str, lane_count: usize) -> Vec<(S
                     .join("\n");
                 let prompt = format!(
                     "你是 Swarm 并发执行团队的【子代理 #{}/{}】（纯执行施工角色）。\n\
-                     其他子代理正在同时并行修改其他模块，请**严格只修改你负责的子任务文件范围**，不要改写无关模块。\n\n\
+                     防打架硬规矩：\n\
+                     1. 其他子代理正在并行开发其余模块，请**严格只修改你负责的子任务文件范围**，不要改写无关模块或公共入口；\n\
+                     2. **严禁启动 GUI 桌面窗口自动化测试、截屏循环或常驻后台服务**（避免多子代理抢占窗口焦点与端口，GUI/端到端验证统一留待合并后执行一次）；仅运行快速单测或静态编译检查即可。\n\n\
                      ### 你专属负责的子任务\n{list_md}\n\n\
                      ### 全局目标背景（只读参考）\n{base_instruction}",
                     idx + 1,
@@ -1222,8 +1316,10 @@ pub fn split_swarm_subtasks(base_instruction: &str, lane_count: usize) -> Vec<(S
             let (title, directive) = slice_templates[idx];
             let prompt = format!(
                 "你是 Swarm 并发执行团队的【子代理 #{}/{}】（纯执行施工角色）。\n\
-                 为了避免并发写冲突，请严格聚焦你专属的分工切面：\n\
-                 {}\n\n\
+                 防打架硬规矩：\n\
+                 1. 为了避免并发写冲突，请严格聚焦你专属的分工切面，不要触碰无关模块：\n\
+                    {}\n\
+                 2. **严禁启动 GUI 窗口自动化测试、截屏循环或常驻后台服务**（统一留待合并后单次验收），仅运行快速单测或静态检查。\n\n\
                  ### 本轮总目标\n{base_instruction}",
                 idx + 1,
                 clamped,
@@ -1294,9 +1390,11 @@ pub fn plan_swarm_lanes(
     Ok(lanes)
 }
 
-/// Swarm It：先将任务拆分为 N 个独立执行子任务，再用用户选定的执行人 CLI 并发施工并统一汇总交付。
+/// Swarm It：先将任务拆分为 N 个独立执行子任务，在 Git 项目下自动启用独立 Worktree 物理隔离防打架，
+/// 并行施工结束后安全合并回主工作区并彻底清理临时工作树。
 #[allow(clippy::too_many_arguments)]
 pub async fn run_swarm(
+    state_dir: &Path,
     project_dir: &Path,
     lane_count: usize,
     instruction: &str,
@@ -1305,8 +1403,10 @@ pub async fn run_swarm(
     all_providers: &[ProviderConfig],
     auto_snapshot_before_run: bool,
     opencode_clean_config_dir: Option<&Path>,
+    project_map_context: Option<&str>,
     guardrails: &GuardrailManager,
     circuit_breaker_keywords: &[String],
+    active_pids: Option<Arc<Mutex<HashSet<u32>>>>,
     cancel_rx: watch::Receiver<bool>,
     swarm_emitter: Option<SwarmEmitter>,
 ) -> Result<SwarmRunResult, String> {
@@ -1327,6 +1427,14 @@ pub async fn run_swarm(
     )?;
     let total_lanes = lanes.len();
 
+    // Git 仓库自动开启 Worktree 物理隔离：每个子代理在独立目录施工，物理杜绝写覆盖打架
+    let worktrees: Vec<IsolatedLaneWorktree> = if can_use_git_worktree(project_dir) {
+        create_swarm_worktrees(state_dir, project_dir, &swarm_id, total_lanes).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let isolated_worktree = worktrees.len() == total_lanes;
+
     // 内部联锁取消通道：任意一路命中风控熔断或外部点击急停，立即同时中止全部并发子进程
     let (internal_cancel_tx, internal_cancel_rx) = watch::channel(false);
     {
@@ -1346,8 +1454,13 @@ pub async fn run_swarm(
         });
     }
 
-    // 先广播全部拆好的子任务通道，让前端蜂群面板瞬间展示每路分工
+    // 先广播全部拆好的子任务通道，让前端蜂群面板瞬间展示每路分工与隔离模式
     if let Some(ref emit) = swarm_emitter {
+        let iso_tag = if isolated_worktree {
+            "独立 Git Worktree 物理隔离"
+        } else {
+            "目录软隔离（非 Git 仓库）"
+        };
         for lane in &lanes {
             emit(SwarmStreamEvent {
                 swarm_id: swarm_id.clone(),
@@ -1356,7 +1469,7 @@ pub async fn run_swarm(
                 provider: lane.provider.id.clone(),
                 status: "queued".into(),
                 line: format!(
-                    "已拆分「{}」→ 派发给 {} 独立进程准备并发施工…",
+                    "[{iso_tag}] 已拆分「{}」→ 派发给 {} 准备并发施工…",
                     lane.title, lane.provider.display_name
                 ),
                 lines_count: 0,
@@ -1366,8 +1479,12 @@ pub async fn run_swarm(
     }
 
     let mut handles = Vec::with_capacity(total_lanes);
-    for lane in lanes {
-        let proj = project_dir.to_path_buf();
+    for (idx, lane) in lanes.into_iter().enumerate() {
+        let lane_exec_dir = if isolated_worktree {
+            worktrees[idx].worktree_path.clone()
+        } else {
+            project_dir.to_path_buf()
+        };
         let ctx_files = context_files.to_vec();
         let gr = guardrails.clone();
         let kws = circuit_breaker_keywords.to_vec();
@@ -1376,6 +1493,8 @@ pub async fn run_swarm(
         let s_emit = swarm_emitter.clone();
         let sid = swarm_id.clone();
         let clean_oc = opencode_clean_config_dir.map(|p| p.to_path_buf());
+        let map_ctx = project_map_context.map(|s| s.to_string());
+        let pids_ref = active_pids.clone();
 
         handles.push(tokio::spawn(async move {
             let lane_start = Instant::now();
@@ -1417,7 +1536,7 @@ pub async fn run_swarm(
             });
 
             let res = dispatch_worker(
-                &proj,
+                &lane_exec_dir,
                 &lane.provider,
                 lane.role,
                 &lane.model,
@@ -1431,11 +1550,14 @@ pub async fn run_swarm(
                 false,
                 false,
                 clean_oc.as_deref(),
+                map_ctx.as_deref(),
+                None,
                 None,
                 None,
                 Vec::new(),
                 &gr,
                 &kws,
+                pids_ref,
                 Some(rx),
                 per_lane_emitter,
             )
@@ -1492,6 +1614,30 @@ pub async fn run_swarm(
 
     let succeeded_lanes = lane_results.iter().filter(|r| r.ok).count();
     let any_cancelled = lane_results.iter().any(|r| r.cancelled);
+
+    // 若启用了 Git Worktree 物理隔离：顺序安全合并成功通道的改动回主工作区，随后彻底清理全部临时 worktree
+    let mut merge_notes = Vec::new();
+    if isolated_worktree {
+        if !any_cancelled {
+            for wt in &worktrees {
+                let lane_ok = lane_results
+                    .iter()
+                    .find(|r| r.lane_id == wt.lane_id)
+                    .map(|r| r.ok)
+                    .unwrap_or(false);
+                if lane_ok {
+                    let outcome = merge_lane_into_main_workspace(project_dir, &swarm_id, wt);
+                    merge_notes.push(outcome.note);
+                }
+            }
+        } else {
+            merge_notes.push("任务已手动急停，已丢弃隔离工作树中的半成品改动，主工作区保持干净。".into());
+        }
+        cleanup_swarm_worktrees(project_dir, &worktrees);
+    } else {
+        merge_notes.push("非 Git 目录未使用 Worktree 物理隔离；建议开启「本地版本保护」获得物理级防冲突合并。".into());
+    }
+
     let total_duration_sec = (started.elapsed().as_secs_f64() * 100.0).round() / 100.0;
     let changed_files = get_git_status_files(project_dir);
 
@@ -1557,6 +1703,8 @@ pub async fn run_swarm(
         total_duration_sec,
         succeeded_lanes,
         total_lanes,
+        isolated_worktree,
+        merge_notes,
         combined_summary,
         how_to_use: swarm_how_to_use,
         highlights,
@@ -1569,6 +1717,26 @@ pub async fn run_swarm(
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn opencode_command_is_forced_to_standalone() {
+        let mut argv = vec!["opencode".into(), "run".into(), "--archived".into()];
+        enforce_opencode_standalone("opencode", &mut argv);
+        assert_eq!(argv[0], "opencode");
+        assert_eq!(argv[1], "--standalone");
+        assert_eq!(argv[2], "run");
+        // 幂等：已经有 --standalone 时不重复插入
+        enforce_opencode_standalone("opencode", &mut argv);
+        assert_eq!(argv.iter().filter(|a| *a == "--standalone").count(), 1);
+        // 显式 --server 模式保持原样
+        let mut custom = vec!["opencode".into(), "--server".into(), "http://127.0.0.1:1".into(), "run".into()];
+        enforce_opencode_standalone("opencode", &mut custom);
+        assert_eq!(custom[1], "--server");
+        // 其他 provider 不受影响
+        let mut other = vec!["codex".into(), "exec".into()];
+        enforce_opencode_standalone("codex", &mut other);
+        assert_eq!(other, vec!["codex", "exec"]);
+    }
 
     #[test]
     fn invocation_injects_model_and_effort_for_agy_and_opencode() {

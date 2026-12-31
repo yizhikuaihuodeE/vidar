@@ -475,12 +475,27 @@ pub struct SwarmRunResult {
     pub total_duration_sec: f64,
     pub succeeded_lanes: usize,
     pub total_lanes: usize,
+    #[serde(default)]
+    pub isolated_worktree: bool,
+    #[serde(default)]
+    pub merge_notes: Vec<String>,
     pub combined_summary: String,
     #[serde(default)]
     pub how_to_use: String,
     pub highlights: Vec<String>,
     pub changed_files: Vec<String>,
     pub lanes: Vec<SwarmLaneResult>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectMapInfo {
+    pub project_name: String,
+    pub stack: Vec<String>,
+    pub key_files: Vec<String>,
+    pub files_scanned: usize,
+    pub generated_at: String,
+    pub markdown: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

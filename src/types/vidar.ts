@@ -302,11 +302,22 @@ export interface SwarmRunResult {
   totalDurationSec: number;
   succeededLanes: number;
   totalLanes: number;
+  isolatedWorktree: boolean;
+  mergeNotes: string[];
   combinedSummary: string;
   howToUse: string;
   highlights: string[];
   changedFiles: string[];
   lanes: SwarmLaneResult[];
+}
+
+export interface ProjectMapInfo {
+  projectName: string;
+  stack: string[];
+  keyFiles: string[];
+  filesScanned: number;
+  generatedAt: string;
+  markdown: string;
 }
 
 // ---------------- v0.2.0 透明对话会话 ----------------

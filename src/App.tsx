@@ -12,6 +12,7 @@ import {
   FolderOpen,
   GitBranch,
   History,
+  Map as MapIcon,
   Menu,
   Monitor,
   Moon,
@@ -42,6 +43,7 @@ import type {
   ExperienceMode,
   GitDiffInfo,
   MemoryHubState,
+  ProjectMapInfo,
   ProviderConfig,
   RoleAssignment,
   SkillDraftResult,
@@ -122,6 +124,9 @@ export const App: React.FC = () => {
   // 跨端记忆中心 & 统一 Skills 中心状态
   const [memoryHub, setMemoryHub] = useState<MemoryHubState | null>(null);
   const [skillsHub, setSkillsHub] = useState<SkillsHubState | null>(null);
+  const [projectMap, setProjectMap] = useState<ProjectMapInfo | null>(null);
+  const [projectMapOpen, setProjectMapOpen] = useState(false);
+  const [warmContextEnabled, setWarmContextEnabled] = useState(true);
   const [memoryModalOpen, setMemoryModalOpen] = useState(false);
   const [skillsModalOpen, setSkillsModalOpen] = useState(false);
   const [skillDraft, setSkillDraft] = useState<SkillDraftResult | null>(null);
@@ -249,7 +254,12 @@ export const App: React.FC = () => {
 
       setDiffLoading(true);
       try {
-        setDiffInfo(await api.getWorkspaceDiff(ws.projectDir, "HEAD"));
+        const [diff, pmap] = await Promise.all([
+          api.getWorkspaceDiff(ws.projectDir, "HEAD"),
+          api.getProjectMap(ws.projectDir, false),
+        ]);
+        setDiffInfo(diff);
+        setProjectMap(pmap);
       } finally {
         setDiffLoading(false);
       }
@@ -602,6 +612,20 @@ export const App: React.FC = () => {
         });
       } else {
         const roleArg = targetStage === "plan" ? "plan" : "implement";
+        // 同任务热续接摘要：压缩提取上一轮关键结论与改动文件（省去重新摸索，又不滚雪球）
+        let warmSummary: string | undefined;
+        if (warmContextEnabled && baseSession.messages.length > 0) {
+          const prevAgent = [...baseSession.messages]
+            .reverse()
+            .find((m) => m.role !== "user" && m.content.trim().length > 0);
+          if (prevAgent) {
+            const filesStr =
+              prevAgent.changedFiles.length > 0
+                ? `\n- 上一轮涉及文件：${prevAgent.changedFiles.slice(0, 10).join(", ")}`
+                : "";
+            warmSummary = `- 上一轮阶段（${prevAgent.stage} / ${prevAgent.provider}）要点：${prevAgent.content.replace(/\s+/g, " ").slice(0, 420)}${filesStr}`;
+          }
+        }
         const res = await api.runWorker({
           projectDir: workspace.projectDir,
           providerId: slot.providerId,
@@ -611,6 +635,7 @@ export const App: React.FC = () => {
           instruction: prompt,
           contextFiles: selectedContextFiles,
           includeReview: targetStage === "build",
+          warmHandoff: warmSummary,
         });
 
         let body = res.outputPreview.trim() || res.summary;
@@ -711,7 +736,13 @@ export const App: React.FC = () => {
       });
       const body = [
         `### ${res.combinedSummary}`,
+        res.isolatedWorktree
+          ? "> **防冲突保障**：全部子代理已在独立 **Git Worktree** 物理隔离目录中并发施工，完工后已自动合并并清理临时分支。"
+          : "> **提示**：当前目录未开启 Git 版本保护，已采用目录边界软隔离并行；开启本地版本保护即可解锁 Git Worktree 物理防冲突。",
         ...res.highlights.map((h) => `- ${h}`),
+        ...(res.mergeNotes.length > 0
+          ? ["\n#### 合并回执", ...res.mergeNotes.map((n) => `- ${n}`)]
+          : []),
       ].join("\n");
       const replyMsg: ChatMessage = {
         id: `a-sw-${Date.now()}`,
@@ -864,7 +895,7 @@ export const App: React.FC = () => {
             <div>
               <div style={{ fontSize: 14, fontWeight: 700, lineHeight: 1.2 }}>Vidar</div>
               <div className="muted-text" style={{ fontSize: 10.5 }}>
-                多 Agent 统一大脑 · v0.2
+                多 Agent 统一大脑 · v0.3
               </div>
             </div>
           </div>
@@ -990,8 +1021,22 @@ export const App: React.FC = () => {
           )}
         </div>
 
-        {/* 底部打破壁垒核心入口：跨端记忆中心 + 统一 Skills 中心 + 设置 */}
+        {/* 底部打破壁垒核心入口：项目地图 + 跨端记忆中心 + 统一 Skills 中心 + 设置 */}
         <div className="sidebar-footer">
+          {workspace && (
+            <button
+              type="button"
+              className="sidebar-hub-btn"
+              onClick={() => setProjectMapOpen(true)}
+            >
+              <span className="row-gap">
+                <MapIcon size={15} style={{ color: "var(--accent)" }} />
+                <span>项目代码地图</span>
+              </span>
+              <span className="badge badge-ok">0 Token</span>
+            </button>
+          )}
+
           <button
             type="button"
             className="sidebar-hub-btn"
@@ -1228,7 +1273,9 @@ export const App: React.FC = () => {
                       <div>
                         <strong style={{ fontSize: 14.5 }}>② 执行阶段就绪 · {roles.builder.providerId}</strong>
                         <div className="muted-text" style={{ fontSize: 12, marginTop: 2 }}>
-                          可按已确认计划单兵执行，或让 Swarm 自动拆分子任务后用 {swarmLanesCount} 个 {roles.builder.providerId} 并行干活。
+                          {workspace.isGitRepo
+                            ? `已就绪 Git Worktree 物理隔离：Swarm ×${swarmLanesCount} 将为每个 ${roles.builder.providerId} 开独立工作树并行施工，零文件写冲突。`
+                            : `可单兵执行或用 ${swarmLanesCount} 个 ${roles.builder.providerId} 拆分并发（开启本地版本保护即可解锁 Git Worktree 物理防冲突）。`}
                         </div>
                       </div>
                       <div className="row-gap">
@@ -1735,6 +1782,23 @@ export const App: React.FC = () => {
                         {selectedContextFiles.length > 0 && ` (${selectedContextFiles.length})`}
                       </button>
 
+                      <button
+                        type="button"
+                        className={`btn btn-ghost btn-sm ${warmContextEnabled ? "active-soft" : ""}`}
+                        onClick={() => {
+                          setWarmContextEnabled((v) => !v);
+                          showToast(
+                            !warmContextEnabled
+                              ? "已开启「热续接」：自动附带上一轮精炼状态与项目地图，省去重复摸索"
+                              : "已切换「干净冷启」：不带上一轮历史，仅附零 Token 项目地图与记忆"
+                          );
+                        }}
+                        title="热续接：连续微调时自动附带上一轮压缩摘要；干净冷启：只带零 Token 项目地图"
+                      >
+                        <Sparkles size={12} />
+                        {warmContextEnabled ? "热续接" : "干净冷启"}
+                      </button>
+
                       {activeStage === "build" && (
                         <div className="row-gap">
                           <select
@@ -1906,6 +1970,61 @@ export const App: React.FC = () => {
           onEnableVersionProtection={() => void handleEnableGit()}
           onSelectDoc={(rel) => void openFilePreview(rel)}
         />
+      )}
+
+      {projectMapOpen && workspace && (
+        <div className="modal-backdrop" onClick={() => setProjectMapOpen(false)}>
+          <div
+            className="modal-dialog"
+            style={{ maxWidth: 740 }}
+            onClick={(e) => e.stopPropagation()}
+            role="dialog"
+            aria-modal="true"
+            aria-label="零 Token 项目代码地图"
+          >
+            <div className="paper-card-header">
+              <div>
+                <h2 className="paper-card-title row-gap">
+                  <MapIcon size={16} style={{ color: "var(--accent)" }} />
+                  零 Token 项目代码地图（自动附带至每次对话）
+                </h2>
+                <div className="muted-text" style={{ fontSize: 12 }}>
+                  毫秒级本地扫描生成（大资源目录自动折叠），让每次新开空白对话第一秒就看懂结构与验证命令，零模型额度消耗。
+                </div>
+              </div>
+              <div className="row-gap">
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={async () => {
+                    const fresh = await api.getProjectMap(workspace.projectDir, true);
+                    setProjectMap(fresh);
+                    showToast("已重新扫描刷新项目代码地图");
+                  }}
+                >
+                  <RotateCcw size={12} />
+                  重新扫描
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-icon"
+                  onClick={() => setProjectMapOpen(false)}
+                  aria-label="关闭"
+                >
+                  <X size={16} />
+                </button>
+              </div>
+            </div>
+            <div className="paper-card-body">
+              <div
+                className="asset-item"
+                style={{ background: "var(--bg-canvas)", padding: 16, maxHeight: "62vh", overflowY: "auto" }}
+              >
+                <MarkdownBlock content={projectMap?.markdown || "正在扫描项目目录…"} />
+              </div>
+            </div>
+          </div>
+        </div>
       )}
 
       {toast && (

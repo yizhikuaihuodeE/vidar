@@ -270,6 +270,8 @@ pub fn pack_worker_context(
     extra_instruction: &str,
     diff_info: Option<&GitDiffInfo>,
     include_review: bool,
+    project_map_context: Option<&str>,
+    warm_handoff_context: Option<&str>,
     planner_memory_context: Option<&str>,
     shared_skills_context: Option<&str>,
     max_prompt_chars: usize,
@@ -289,6 +291,23 @@ pub fn pack_worker_context(
         role_instruction(role, experience_mode)
     );
     sections.push(("role_header".into(), header));
+
+    // 零 Token 自动生成的项目代码地图：让空白新对话第一秒看懂目录、技术栈与测试命令，告别盲目摸索
+    if let Some(map_md) = project_map_context {
+        if !map_md.trim().is_empty() {
+            sections.push(("project_map".into(), map_md.trim().to_string()));
+        }
+    }
+
+    // 同任务热续接摘要（仅在用户开启热续接的连续轮次注入，省去重读上下文又避免历史滚雪球）
+    if let Some(warm) = warm_handoff_context {
+        if !warm.trim().is_empty() {
+            sections.push((
+                "warm_handoff".into(),
+                format!("## 同任务热续接上下文（紧接上一轮状态）\n\n{}", warm.trim()),
+            ));
+        }
+    }
 
     // 跨 Agent 共享记忆（USER_PROFILE / PROJECT_MEMORY / 只读历史引用，严格隔离防注入）
     if let Some(mem_ctx) = planner_memory_context {
@@ -478,6 +497,8 @@ mod tests {
             "完善第二章节",
             None,
             true,
+            Some("# 项目代码地图：demo\n- 技术栈：Rust"),
+            Some("上一轮已改动 src/app.rs"),
             Some("SHARED_MEM_OK"),
             Some("SKILL_ROUTER_OK"),
             100_000,
@@ -487,6 +508,8 @@ mod tests {
         assert!(packed.prompt.contains("正文内容"));
         assert!(!packed.prompt.contains("OLD_NOISE_999"));
         assert!(!packed.prompt.contains("SECRET=abc"));
+        assert!(packed.prompt.contains("项目代码地图"));
+        assert!(packed.prompt.contains("上一轮已改动"));
         assert!(packed.prompt.contains("SHARED_MEM_OK"));
         assert!(packed.prompt.contains("SKILL_ROUTER_OK"));
         assert!(packed.skipped_files.len() >= 5);
@@ -499,6 +522,8 @@ mod tests {
             "设计新模块",
             None,
             false,
+            None,
+            None,
             Some("PLANNER_LONG_TERM_MEMORY_OK"),
             None,
             100_000,
@@ -515,6 +540,8 @@ mod tests {
             "重构并发队列",
             None,
             false,
+            None,
+            None,
             None,
             None,
             100_000,

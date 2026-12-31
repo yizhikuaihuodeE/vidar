@@ -17,6 +17,7 @@ import type {
   MemoryMatch,
   PlannerMemoryBundle,
   PlannerNote,
+  ProjectMapInfo,
   ProviderConfig,
   ProviderModelOption,
   RevisionPrepared,
@@ -680,7 +681,13 @@ export async function runSwarm(params: {
       totalDurationSec: 1.8,
       succeededLanes: count,
       totalLanes: count,
-      combinedSummary: `蜂群 ${count} 条子代理全部协同完成（总耗时 1.8s），共完成 2 个项目文件的改动与校验。`,
+      isolatedWorktree: true,
+      mergeNotes: [
+        "通道 #1 已从独立 Worktree 无冲突合并回主工作区。",
+        "通道 #2 已从独立 Worktree 无冲突合并回主工作区。",
+        "通道 #3 已从独立 Worktree 无冲突合并回主工作区。",
+      ].slice(0, count),
+      combinedSummary: `蜂群 ${count} 条子代理全部在独立 Git Worktree 中协同完成（总耗时 1.8s），共完成 2 个项目文件的无冲突合并。`,
       howToUse:
         "1. 点击下方文件即可直接阅读更新后的文档与代码；\n2. 如需运行校验，在项目目录执行 `npm test` 即可看到全部通过结果。",
       highlights: laneMeta.map((l) => `【${l.title} · ${l.provider}】${l.summary}`),
@@ -993,6 +1000,26 @@ export async function deletePlannerNote(noteId: string): Promise<boolean> {
   return tauriInvoke<boolean>("delete_planner_note", { noteId });
 }
 
+export async function getProjectMap(
+  projectDir: string,
+  forceRefresh = false
+): Promise<ProjectMapInfo> {
+  if (!isTauriRuntime()) {
+    return {
+      projectName: projectDir.split(/[\\/]/).filter(Boolean).pop() || "demo-project",
+      stack: ["Node.js / TypeScript / React / Vite", "Rust (Cargo)"],
+      keyFiles: ["package.json", "src-tauri/Cargo.toml", "AGENTS.md", "README.md"],
+      filesScanned: 58,
+      generatedAt: "刚刚（零 Token）",
+      markdown: `# 项目代码地图：product-launch-kit（零 Token 自动生成）\n- **技术栈**：Node.js / TypeScript / React / Vite + Rust (Cargo)\n- **关键入口文件**：\`package.json\`, \`src-tauri/Cargo.toml\`, \`AGENTS.md\`, \`README.md\`\n- **验证与构建命令**：\`npm run typecheck\` | \`npm test\` | \`cargo test\`\n\n### 核心目录结构\n\`\`\`text\n- src/\n  - App.tsx\n  - components/\n  - lib/\n- src-tauri/\n  - src/\n- docs/\n  - release-plan.md\n\`\`\`\n`,
+    };
+  }
+  return tauriInvoke<ProjectMapInfo>("get_project_map", {
+    projectDir,
+    forceRefresh,
+  });
+}
+
 export async function runWorker(params: {
   projectDir: string;
   providerId: string;
@@ -1002,6 +1029,7 @@ export async function runWorker(params: {
   instruction: string;
   contextFiles: string[];
   includeReview: boolean;
+  warmHandoff?: string;
 }): Promise<WorkerRunResult> {
   if (!isTauriRuntime()) {
     await new Promise((r) => setTimeout(r, 380));
@@ -1072,6 +1100,7 @@ export async function runWorker(params: {
     instruction: params.instruction,
     contextFiles: params.contextFiles,
     includeReview: params.includeReview,
+    warmHandoff: params.warmHandoff ?? null,
   });
 }
 

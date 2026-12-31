@@ -580,6 +580,8 @@ pub fn load_settings(state_dir: &Path) -> AppSettings {
     if loaded.circuit_breaker_keywords.is_empty() {
         loaded.circuit_breaker_keywords = default_circuit_breaker_keywords();
     }
+    // 将迁移升级后的配置（如 OpenCode --standalone 与清理旧版 gemini）立即落盘，避免磁盘残留旧命令
+    let _ = save_settings(state_dir, &loaded);
     loaded
 }
 
